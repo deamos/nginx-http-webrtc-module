@@ -16,6 +16,7 @@
 #include "ngx_rtmp_play_module.h"
 #include "ngx_rtmp_codec_module.h"
 #include "ngx_rtmp_record_module.h"
+#include "ngx_rtmp_webrtc_module.h"
 
 
 static ngx_int_t ngx_rtmp_stat_init_process(ngx_cycle_t *cycle);
@@ -729,6 +730,16 @@ ngx_rtmp_stat_live(ngx_http_request_t *r, ngx_chain_t ***lll,
                         if (ctx->active) {
                             NGX_RTMP_STAT_L("<active/>\r\n");
                         }
+
+                        NGX_RTMP_STAT_L("<protocol>");
+                        if (ctx->protocol == NGX_RTMP_PROTOCOL_WEBRTC) {
+                            NGX_RTMP_STAT_L("webrtc");
+                        } else if (ctx->protocol == NGX_RTMP_PROTOCOL_HTTP) {
+                            NGX_RTMP_STAT_L("http-flv");
+                        } else {
+                            NGX_RTMP_STAT_L("rtmp");
+                        }
+                        NGX_RTMP_STAT_L("</protocol>\r\n");
                     } else {
                         NGX_RTMP_STAT_L("\"dropped\":");
                         NGX_RTMP_STAT(buf, ngx_snprintf(buf, sizeof(buf),
@@ -760,6 +771,15 @@ ngx_rtmp_stat_live(ngx_http_request_t *r, ngx_chain_t ***lll,
                             NGX_RTMP_STAT_L("true");
                         } else {
                             NGX_RTMP_STAT_L("false");
+                        }
+
+                        NGX_RTMP_STAT_L(",\"protocol\":\"");
+                        if (ctx->protocol == NGX_RTMP_PROTOCOL_WEBRTC) {
+                            NGX_RTMP_STAT_L("webrtc\"");
+                        } else if (ctx->protocol == NGX_RTMP_PROTOCOL_HTTP) {
+                            NGX_RTMP_STAT_L("http-flv\"");
+                        } else {
+                            NGX_RTMP_STAT_L("rtmp\"");
                         }
                     }
 

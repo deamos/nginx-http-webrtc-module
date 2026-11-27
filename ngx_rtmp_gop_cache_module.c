@@ -49,7 +49,7 @@ static char *ngx_rtmp_gop_cache_merge_app_conf(ngx_conf_t *cf,
 
 
 extern ngx_rtmp_live_proc_handler_t  *ngx_rtmp_live_proc_handlers
-                                      [NGX_RTMP_PROTOCOL_HTTP + 1];
+                                      [NGX_RTMP_PROTOCOL_WEBRTC + 1];
 extern ngx_module_t                   ngx_http_flv_live_module;
 
 
@@ -908,6 +908,10 @@ ngx_rtmp_gop_cache_play(ngx_rtmp_session_t *s, ngx_rtmp_play_t *v)
 #ifdef NGX_DEBUG
     ngx_msec_t                      start, end;
 #endif
+
+    if (s->webrtc) {
+        goto next;
+    }
 
     gacf = ngx_rtmp_get_module_app_conf(s, ngx_rtmp_gop_cache_module);
     if (gacf == NULL || !gacf->gop_cache) {

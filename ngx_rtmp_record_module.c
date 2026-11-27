@@ -12,6 +12,7 @@
 #include "ngx_rtmp_netcall_module.h"
 #include "ngx_rtmp_codec_module.h"
 #include "ngx_rtmp_record_module.h"
+#include "ngx_rtmp_webrtc_module.h"
 
 
 ngx_rtmp_record_done_pt             ngx_rtmp_record_done;
@@ -507,6 +508,10 @@ ngx_rtmp_record_node_open(ngx_rtmp_session_t *s,
 
     ngx_log_debug2(NGX_LOG_DEBUG_RTMP, s->connection->log, 0,
                    "record: %V opened '%V'", &rracf->id, &path);
+
+    if (s->webrtc) {
+        ngx_rtmp_webrtc_request_pub_keyframe(s);
+    }
 
     if (rracf->notify) {
         ngx_rtmp_send_status(s, "NetStream.Record.Start", "status",

@@ -14,6 +14,7 @@
 #include "ngx_rtmp_netcall_module.h"
 #include "ngx_rtmp_record_module.h"
 #include "ngx_rtmp_relay_module.h"
+#include "ngx_rtmp_webrtc_module.h"
 
 
 static ngx_rtmp_connect_pt                      next_connect;
@@ -982,6 +983,9 @@ ngx_rtmp_notify_connect_handle(ngx_rtmp_session_t *s,
 
     rc = ngx_rtmp_notify_parse_http_retcode(s, in);
     if (rc == NGX_ERROR) {
+        if (s->webrtc) {
+            ngx_rtmp_webrtc_on_connect_done(s, NGX_ERROR);
+        }
         return NGX_ERROR;
     }
 
@@ -999,6 +1003,11 @@ ngx_rtmp_notify_connect_handle(ngx_rtmp_session_t *s,
     }
 
     rc = next_connect(s, v);
+    if (s->webrtc && s->notify_connect) {
+        s->notify_connect = 0;
+        ngx_rtmp_webrtc_on_connect_done(s, rc);
+        return rc;
+    }
     if (rc == NGX_OK && s->notify_connect) {
         r = s->data;
         if (r) {
@@ -1051,6 +1060,9 @@ ngx_rtmp_notify_publish_handle(ngx_rtmp_session_t *s,
     rc = ngx_rtmp_notify_parse_http_retcode(s, in);
     if (rc == NGX_ERROR) {
         ngx_rtmp_notify_clear_flag(s, NGX_RTMP_NOTIFY_PUBLISHING);
+        if (s->webrtc) {
+            ngx_rtmp_webrtc_on_notify_done(s, NGX_ERROR);
+        }
         return NGX_ERROR;
     }
 
@@ -1067,6 +1079,21 @@ ngx_rtmp_notify_publish_handle(ngx_rtmp_session_t *s,
                                            sizeof(name) - 1);
     if (rc <= 0) {
         goto next;
+    }
+
+    if (s->webrtc &&
+        ((rc > 7 && ngx_strncasecmp(name, (u_char *) "http://", 7) == 0) ||
+         (rc > 8 && ngx_strncasecmp(name, (u_char *) "https://", 8) == 0)))
+    {
+        s->webrtc_redirect_url.data = ngx_palloc(s->connection->pool, rc + 1);
+        if (s->webrtc_redirect_url.data) {
+            ngx_memcpy(s->webrtc_redirect_url.data, name, rc);
+            s->webrtc_redirect_url.data[rc] = '\0';
+            s->webrtc_redirect_url.len = (size_t) rc;
+        }
+        ngx_rtmp_notify_clear_flag(s, NGX_RTMP_NOTIFY_PUBLISHING);
+        ngx_rtmp_webrtc_on_notify_done(s, NGX_AGAIN);
+        return NGX_OK;
     }
 
     if (ngx_strncasecmp(name, (u_char *) "rtmp://", 7)) {
@@ -1134,6 +1161,9 @@ ngx_rtmp_notify_play_handle(ngx_rtmp_session_t *s,
     rc = ngx_rtmp_notify_parse_http_retcode(s, in);
     if (rc == NGX_ERROR) {
         ngx_rtmp_notify_clear_flag(s, NGX_RTMP_NOTIFY_PLAYING);
+        if (s->webrtc) {
+            ngx_rtmp_webrtc_on_notify_done(s, NGX_ERROR);
+        }
         return NGX_ERROR;
     }
 
@@ -1150,6 +1180,21 @@ ngx_rtmp_notify_play_handle(ngx_rtmp_session_t *s,
                                            sizeof(name) - 1);
     if (rc <= 0) {
         goto next;
+    }
+
+    if (s->webrtc &&
+        ((rc > 7 && ngx_strncasecmp(name, (u_char *) "http://", 7) == 0) ||
+         (rc > 8 && ngx_strncasecmp(name, (u_char *) "https://", 8) == 0)))
+    {
+        s->webrtc_redirect_url.data = ngx_palloc(s->connection->pool, rc + 1);
+        if (s->webrtc_redirect_url.data) {
+            ngx_memcpy(s->webrtc_redirect_url.data, name, rc);
+            s->webrtc_redirect_url.data[rc] = '\0';
+            s->webrtc_redirect_url.len = (size_t) rc;
+        }
+        ngx_rtmp_notify_clear_flag(s, NGX_RTMP_NOTIFY_PLAYING);
+        ngx_rtmp_webrtc_on_notify_done(s, NGX_AGAIN);
+        return NGX_OK;
     }
 
     if (ngx_strncasecmp(name, (u_char *) "rtmp://", 7)) {

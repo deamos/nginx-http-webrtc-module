@@ -1,0 +1,10 @@
+.build/
+*.o
+*.so
+*.flv
+*.ts
+*.m3u8
+*.mpd
+*.m4s
+*.log
+*.pid

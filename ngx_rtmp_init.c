@@ -353,6 +353,12 @@ ngx_rtmp_close_session_handler(ngx_event_t *e)
         ngx_destroy_pool(s->out_pool);
     }
 
+    if (s->webrtc) {
+        extern void ngx_rtmp_webrtc_close_session(ngx_rtmp_session_t *s);
+        ngx_rtmp_webrtc_close_session(s);
+        return;
+    }
+
     ngx_rtmp_close_connection(c);
 }
 

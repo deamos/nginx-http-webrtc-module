@@ -63,6 +63,11 @@ ngx_rtmp_send_shared_packet(ngx_rtmp_session_t *s, ngx_chain_t *cl)
 
     cscf = ngx_rtmp_get_module_srv_conf(s, ngx_rtmp_core_module);
 
+    if (s->webrtc) {
+        ngx_rtmp_free_shared_chain(cscf, cl);
+        return NGX_OK;
+    }
+
     if (!s->relay) {
         /* rquest from http */
         r = s->data;

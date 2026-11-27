@@ -1,4 +1,4 @@
-ngx_addon_name="ngx_http_flv_live_module"
+ngx_addon_name="ngx_http_webrtc_module"
 
 RTMP_CORE_MODULES="                                         \
                 ngx_rtmp_module                             \
@@ -22,6 +22,7 @@ RTMP_CORE_MODULES="                                         \
                 ngx_rtmp_limit_module                       \
                 ngx_rtmp_hls_module                         \
                 ngx_rtmp_dash_module                        \
+                ngx_rtmp_webrtc_module                      \
                 ngx_rtmp_notify_module                      \
                 "
 
@@ -30,6 +31,7 @@ RTMP_HTTP_MODULES="                                         \
                 ngx_rtmp_stat_module                        \
                 ngx_rtmp_control_module                     \
                 ngx_http_flv_live_module                    \
+                ngx_http_webrtc_module                      \
                 "
 
 
@@ -55,6 +57,15 @@ RTMP_DEPS="                                                     \
                 $ngx_addon_dir/hls/ngx_rtmp_mpegts.h            \
                 $ngx_addon_dir/hls/ngx_rtmp_mpegts_crc.h        \
                 $ngx_addon_dir/dash/ngx_rtmp_mp4.h              \
+                $ngx_addon_dir/webrtc/ngx_webrtc_sdp.h          \
+                $ngx_addon_dir/webrtc/ngx_webrtc_stun.h         \
+                $ngx_addon_dir/webrtc/ngx_webrtc_dtls.h         \
+                $ngx_addon_dir/webrtc/ngx_webrtc_srtp.h         \
+                $ngx_addon_dir/webrtc/ngx_webrtc_rtp.h          \
+                $ngx_addon_dir/webrtc/ngx_webrtc_h264.h         \
+                $ngx_addon_dir/webrtc/ngx_webrtc_transcode.h    \
+                $ngx_addon_dir/webrtc/ngx_rtmp_webrtc_module.h  \
+                $ngx_addon_dir/webrtc/ngx_http_webrtc_module.h  \
                 "
 
 
@@ -96,11 +107,20 @@ RTMP_CORE_SRCS="                                                \
                 $ngx_addon_dir/hls/ngx_rtmp_mpegts.c            \
                 $ngx_addon_dir/hls/ngx_rtmp_mpegts_crc.c        \
                 $ngx_addon_dir/dash/ngx_rtmp_mp4.c              \
+                $ngx_addon_dir/webrtc/ngx_webrtc_sdp.c          \
+                $ngx_addon_dir/webrtc/ngx_webrtc_stun.c         \
+                $ngx_addon_dir/webrtc/ngx_webrtc_dtls.c         \
+                $ngx_addon_dir/webrtc/ngx_webrtc_srtp.c         \
+                $ngx_addon_dir/webrtc/ngx_webrtc_rtp.c          \
+                $ngx_addon_dir/webrtc/ngx_webrtc_h264.c         \
+                $ngx_addon_dir/webrtc/ngx_webrtc_transcode.c    \
+                $ngx_addon_dir/webrtc/ngx_rtmp_webrtc_module.c  \
                 "
 
 
 RTMP_HTTP_DEPS="                                                \
                 $ngx_addon_dir/ngx_http_flv_live_module.h       \
+                $ngx_addon_dir/webrtc/ngx_http_webrtc_module.h  \
                 "
 
 
@@ -108,11 +128,61 @@ RTMP_HTTP_SRCS="                                                \
                 $ngx_addon_dir/ngx_rtmp_stat_module.c           \
                 $ngx_addon_dir/ngx_rtmp_control_module.c        \
                 $ngx_addon_dir/ngx_http_flv_live_module.c       \
+                $ngx_addon_dir/webrtc/ngx_http_webrtc_module.c  \
                 "
 
+# Required WebRTC dependencies (libsrtp2 + libopus + FFmpeg libavcodec/libswresample/libavutil)
+WEBRTC_CFLAGS=""
+WEBRTC_LIBS=""
+
+if ! command -v pkg-config >/dev/null 2>&1; then
+    cat << END
+
+$0: error: nginx-http-webrtc-module requires pkg-config to locate WebRTC libraries.
+
+Install pkg-config and required libraries, e.g.:
+  Debian/Ubuntu: sudo apt-get install -y pkg-config libsrtp2-dev libopus-dev libavcodec-dev libswresample-dev libavutil-dev
+  Fedora/RHEL:   sudo dnf install -y pkgconf-pkg-config libsrtp-devel opus-devel ffmpeg-free-devel
+  Alpine:        apk add pkgconf libsrtp-dev opus-dev ffmpeg-dev
+  macOS:         brew install pkg-config srtp opus ffmpeg
+
+END
+    exit 1
+fi
+
+WEBRTC_MISSING_PKGS=""
+for pkg in libsrtp2 opus libavcodec libswresample libavutil; do
+    if ! pkg-config --exists "$pkg" 2>/dev/null; then
+        WEBRTC_MISSING_PKGS="$WEBRTC_MISSING_PKGS $pkg"
+    fi
+done
+
+if [ -n "$WEBRTC_MISSING_PKGS" ]; then
+    cat << END
+
+$0: error: nginx-http-webrtc-module requires the following missing pkg-config packages:$WEBRTC_MISSING_PKGS
+
+Install them for your platform and re-run ./configure:
+  Debian/Ubuntu: sudo apt-get install -y pkg-config libsrtp2-dev libopus-dev libavcodec-dev libswresample-dev libavutil-dev
+  Fedora/RHEL:   sudo dnf install -y pkgconf-pkg-config libsrtp-devel opus-devel ffmpeg-free-devel
+  Alpine:        apk add pkgconf libsrtp-dev opus-dev ffmpeg-dev
+  Arch:          sudo pacman -S pkgconf libsrtp opus ffmpeg
+  macOS:         brew install pkg-config srtp opus ffmpeg
+
+END
+    exit 1
+fi
+
+echo " + nginx-http-webrtc-module: libsrtp2 ($(pkg-config --modversion libsrtp2)), opus ($(pkg-config --modversion opus)), libavcodec ($(pkg-config --modversion libavcodec))"
+WEBRTC_CFLAGS="-DNGX_WEBRTC_HAVE_LIBSRTP2=1 -DNGX_WEBRTC_HAVE_TRANSCODE=1 $(pkg-config --cflags libsrtp2 opus libavcodec libswresample libavutil)"
+WEBRTC_LIBS="$(pkg-config --libs libsrtp2 opus libavcodec libswresample libavutil)"
+
 if [ -f auto/module ] ; then
-    ngx_module_incs=$ngx_addon_dir
+    ngx_module_incs="$ngx_addon_dir $ngx_addon_dir/webrtc"
     ngx_module_deps="$RTMP_DEPS $RTMP_HTTP_DEPS"
+    ngx_module_libs="$WEBRTC_LIBS"
+
+    CFLAGS="$CFLAGS $WEBRTC_CFLAGS"
 
     if [ $ngx_module_link = DYNAMIC ] ; then
         ngx_module_name="$ngx_addon_name $RTMP_CORE_MODULES $RTMP_HTTP_MODULES"
@@ -135,6 +205,7 @@ if [ -f auto/module ] ; then
         ngx_module_name=$RTMP_CORE_MODULES
         ngx_module_deps=$RTMP_DEPS
         ngx_module_srcs=$RTMP_CORE_SRCS
+        ngx_module_libs="$WEBRTC_LIBS"
 
         . auto/module
 
@@ -143,6 +214,7 @@ if [ -f auto/module ] ; then
         ngx_module_name=$RTMP_HTTP_MODULES
         ngx_module_deps=$RTMP_HTTP_DEPS
         ngx_module_srcs=$RTMP_HTTP_SRCS
+        ngx_module_libs=""
 
         . auto/module
     fi
@@ -154,8 +226,8 @@ else
     NGX_ADDON_DEPS="$NGX_ADDON_DEPS $RTMP_DEPS $RTMP_HTTP_DEPS"
     NGX_ADDON_SRCS="$NGX_ADDON_SRCS $RTMP_CORE_SRCS $RTMP_HTTP_SRCS"
 
-    CFLAGS="$CFLAGS -I$ngx_addon_dir"
+    CFLAGS="$CFLAGS -I$ngx_addon_dir -I$ngx_addon_dir/webrtc $WEBRTC_CFLAGS"
+    CORE_LIBS="$CORE_LIBS $WEBRTC_LIBS"
 fi
 
 USE_OPENSSL=YES
-

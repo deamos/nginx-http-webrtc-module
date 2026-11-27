@@ -12,6 +12,7 @@
 #include "ngx_rtmp_cmd_module.h"
 #include "ngx_rtmp_codec_module.h"
 #include "ngx_http_flv_live_module.h"
+#include "ngx_rtmp_webrtc_module.h"
 
 
 static ngx_rtmp_publish_pt              next_publish;
@@ -57,7 +58,7 @@ ngx_rtmp_live_proc_handler_t  ngx_rtmp_live_proc_handler = {
 
 
 extern ngx_rtmp_live_proc_handler_t  *ngx_rtmp_live_proc_handlers
-                                      [NGX_RTMP_PROTOCOL_HTTP + 1];
+                                      [NGX_RTMP_PROTOCOL_WEBRTC + 1];
 extern ngx_module_t                   ngx_http_flv_live_module;
 
 static ngx_command_t  ngx_rtmp_live_commands[] = {
@@ -447,6 +448,8 @@ ngx_rtmp_live_set_status(ngx_rtmp_session_t *s, ngx_chain_t *control,
 
                 if (pctx->protocol == NGX_RTMP_PROTOCOL_HTTP) {
                     ngx_http_flv_live_set_status(pctx->session, active);
+                } else if (pctx->protocol == NGX_RTMP_PROTOCOL_WEBRTC) {
+                    ngx_rtmp_webrtc_set_status(pctx->session, active);
                 } else {
                     ngx_rtmp_live_set_status(pctx->session, control, status,
                                          nstatus, active);
@@ -461,6 +464,8 @@ ngx_rtmp_live_set_status(ngx_rtmp_session_t *s, ngx_chain_t *control,
 
     if (ctx->protocol == NGX_RTMP_PROTOCOL_HTTP) {
         ngx_http_flv_live_set_status(s, active);
+    } else if (ctx->protocol == NGX_RTMP_PROTOCOL_WEBRTC) {
+        ngx_rtmp_webrtc_set_status(s, active);
     } else {
         if (control && ngx_rtmp_send_message(s, control, 0) != NGX_OK) {
             ngx_rtmp_finalize_session(s);
@@ -657,7 +662,8 @@ ngx_rtmp_live_join(ngx_rtmp_session_t *s, u_char *name, unsigned publisher)
     ngx_memzero(ctx, sizeof(*ctx));
 
     ctx->session = s;
-    ctx->protocol = NGX_RTMP_PROTOCOL_RTMP;
+    ctx->protocol = s->webrtc ? NGX_RTMP_PROTOCOL_WEBRTC
+                              : NGX_RTMP_PROTOCOL_RTMP;
 
     ngx_log_debug1(NGX_LOG_DEBUG_RTMP, s->connection->log, 0,
                    "live: join '%s'", name);
@@ -912,7 +918,7 @@ ngx_rtmp_live_av(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     meta_version = 0;
     mandatory = 0;
 
-    for (i = 0; i <= NGX_RTMP_PROTOCOL_HTTP; i++) {
+    for (i = 0; i <= NGX_RTMP_PROTOCOL_WEBRTC; i++) {
         handler = ngx_rtmp_live_proc_handlers[i];
 
         handler->meta = NULL;
@@ -1002,7 +1008,9 @@ ngx_rtmp_live_av(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     /* broadcast to all subscribers */
 
     for (pctx = ctx->stream->ctx; pctx; pctx = pctx->next) {
-        if (pctx == ctx || pctx->paused) {
+        if (pctx == ctx || pctx->paused ||
+            pctx->protocol == NGX_RTMP_PROTOCOL_WEBRTC)
+        {
             continue;
         }
 
@@ -1197,7 +1205,9 @@ ngx_rtmp_live_av(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
         ss->current_time = cs->timestamp;
     }
 
-    for (i = 0; i <= NGX_RTMP_PROTOCOL_HTTP; i++) {
+    peers += ngx_rtmp_webrtc_broadcast_av(s, ctx->stream, h, in, codec_ctx);
+
+    for (i = 0; i <= NGX_RTMP_PROTOCOL_WEBRTC; i++) {
         handler = ngx_rtmp_live_proc_handlers[i];
 
         if (handler->meta) {
@@ -1317,7 +1327,9 @@ ngx_rtmp_live_data(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     rpkt = ngx_rtmp_append_shared_bufs(cscf, data, in);
 
     for (pctx = ctx->stream->ctx; pctx; pctx = pctx->next) {
-        if (pctx == ctx || pctx->paused) {
+        if (pctx == ctx || pctx->paused ||
+            pctx->protocol == NGX_RTMP_PROTOCOL_WEBRTC)
+        {
             continue;
         }
 

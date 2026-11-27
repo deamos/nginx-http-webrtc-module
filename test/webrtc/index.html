@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>nginx-http-webrtc-module — OBS &amp; Multi-Protocol Test Console</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --border: #334155;
+    --text: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8;
+    --green: #22c55e; --red: #ef4444; --amber: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px; font-family: system-ui, -apple-system, sans-serif;
+    background: var(--bg); color: var(--text); line-height: 1.45;
+  }
+  h1 { margin: 0 0 6px; font-size: 1.5rem; }
+  h2 { margin: 0 0 12px; font-size: 1.1rem; color: var(--accent); }
+  .subtitle { color: var(--muted); margin-bottom: 18px; font-size: 0.92rem; }
+  .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); }
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 16px;
+  }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+  label { font-size: 0.85rem; color: var(--muted); }
+  input, select {
+    background: #0b1220; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 10px; font-size: 0.9rem;
+  }
+  button {
+    background: var(--accent); color: #082f49; border: none; border-radius: 6px;
+    padding: 7px 12px; font-weight: 600; cursor: pointer; font-size: 0.85rem;
+  }
+  button.secondary { background: #334155; color: var(--text); }
+  button.danger { background: var(--red); color: #fff; }
+  button.success { background: var(--green); color: #052e16; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  video {
+    width: 100%; background: #000; border-radius: 8px; aspect-ratio: 16/9;
+    display: block; margin-bottom: 8px;
+  }
+  code, pre {
+    background: #0b1220; border: 1px solid var(--border); border-radius: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem;
+  }
+  code { padding: 3px 6px; }
+  pre { padding: 10px; overflow: auto; max-height: 260px; margin: 0; }
+  .badge {
+    display: inline-block; padding: 2px 8px; border-radius: 999px;
+    font-size: 0.75rem; font-weight: 600; background: #334155; color: var(--text);
+  }
+  .badge.ok { background: #14532d; color: #86efac; }
+  .badge.warn { background: #78350f; color: #fde68a; }
+  .badge.err { background: #7f1d1d; color: #fca5a5; }
+  .kv { display: grid; grid-template-columns: 110px 1fr auto; gap: 6px; align-items: center; margin-bottom: 6px; }
+  .kv code { overflow-x: auto; white-space: nowrap; }
+  .small { font-size: 0.8rem; color: var(--muted); }
+</style>
+<!-- Optional CDN players for HTTP-FLV & HLS verification -->
+<script src="https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js" integrity="sha384-Z2H/TjKWDNZA/2luGOnjLx9pcva7cK4VSWC+hZn78Kr5uG8YbMpxdz+wWXBMO6N/" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js" integrity="sha384-9v3HcdYrO3D+OPDTjZ40RXocgE4GtXVCd3/mCS62JsM93JXgI1afJVuwjFvsu6ni" crossorigin="anonymous"></script>
+</head>
+<body>
+
+<h1>nginx-http-webrtc-module — Test Console</h1>
+<div class="subtitle">
+  Verify OBS Studio &amp; Browser ingest (WHIP / RTMP) and multi-protocol playback (WHEP / HTTP-FLV / HLS / RTMP), multi-application routing, recording, and redirects.
+</div>
+
+<!-- Target App & Stream Selector + OBS Quick Config -->
+<div class="card" style="margin-bottom:16px;">
+  <h2>1. Target Application, Stream &amp; OBS Studio Settings</h2>
+  <div class="row">
+    <label>Application:</label>
+    <select id="appSelect">
+      <option value="live">live</option>
+      <option value="secondary">secondary</option>
+    </select>
+    <input id="customApp" placeholder="or custom app..." style="width:150px;">
+    <label>Stream Key:</label>
+    <input id="streamKey" value="test" style="width:160px;">
+    <label>RTMP Port:</label>
+    <input id="rtmpPort" value="1935" style="width:80px;">
+  </div>
+
+  <div class="kv">
+    <span class="small">OBS WHIP Server:</span>
+    <code id="obsWhipUrl"></code>
+    <button class="secondary" onclick="copyEl('obsWhipUrl')">Copy</button>
+  </div>
+  <div class="kv">
+    <span class="small">OBS RTMP Server:</span>
+    <code id="obsRtmpUrl"></code>
+    <button class="secondary" onclick="copyEl('obsRtmpUrl')">Copy</button>
+  </div>
+  <div class="kv">
+    <span class="small">WHEP Endpoint:</span>
+    <code id="whepUrlDisplay"></code>
+    <button class="secondary" onclick="copyEl('whepUrlDisplay')">Copy</button>
+  </div>
+  <div class="kv">
+    <span class="small">HTTP-FLV URL:</span>
+    <code id="flvUrlDisplay"></code>
+    <button class="secondary" onclick="copyEl('flvUrlDisplay')">Copy</button>
+  </div>
+  <div class="kv">
+    <span class="small">HLS Playlist:</span>
+    <code id="hlsUrlDisplay"></code>
+    <button class="secondary" onclick="copyEl('hlsUrlDisplay')">Copy</button>
+  </div>
+  <div class="small" style="margin-top:6px;">
+    <strong>OBS Tip:</strong> For <strong>WHIP</strong>, choose <em>Settings → Stream → Service: WHIP</em>, paste the WHIP Server URL above (Bearer Token optional).
+    For <strong>RTMP → WebRTC</strong>, set x264 <em>Tune: zerolatency</em> or <em>Max B-frames: 0</em> for smooth ultra-low-latency browser playback.
+  </div>
+</div>
+
+<div class="grid">
+  <!-- Browser WHIP Publisher -->
+  <div class="card">
+    <h2>2. Browser WebRTC Ingest (WHIP Publish)</h2>
+    <video id="pubVideo" autoplay muted playsinline></video>
+    <div class="row">
+      <select id="pubSource">
+        <option value="synthetic">Synthetic Test Pattern + 440Hz Tone (No Webcam Needed)</option>
+        <option value="camera">Webcam + Microphone</option>
+        <option value="screen">Screen Share</option>
+      </select>
+    </div>
+    <div class="row">
+      <button class="success" id="btnStartWhip" onclick="startWhip()">Start WHIP Publish</button>
+      <button class="danger" id="btnStopWhip" onclick="stopWhip()" disabled>Stop WHIP</button>
+      <span id="whipBadge" class="badge">idle</span>
+    </div>
+    <div id="whipInfo" class="small"></div>
+  </div>
+
+  <!-- WHEP WebRTC Player -->
+  <div class="card">
+    <h2>3. WebRTC Playback (WHEP)</h2>
+    <video id="whepVideo" autoplay controls playsinline muted></video>
+    <div class="row">
+      <button class="success" id="btnStartWhep" onclick="startWhep()">Play WHEP</button>
+      <button class="danger" id="btnStopWhep" onclick="stopWhep()" disabled>Stop WHEP</button>
+      <span id="whepBadge" class="badge">idle</span>
+    </div>
+    <div id="whepInfo" class="small"></div>
+  </div>
+
+  <!-- HTTP-FLV Player -->
+  <div class="card">
+    <h2>4. HTTP-FLV Playback (Backward-Compatible)</h2>
+    <video id="flvVideo" autoplay controls playsinline muted></video>
+    <div class="row">
+      <button onclick="startFlv()">Play HTTP-FLV</button>
+      <button class="secondary" onclick="stopFlv()">Stop</button>
+      <span id="flvBadge" class="badge">idle</span>
+    </div>
+    <div id="flvInfo" class="small"></div>
+  </div>
+
+  <!-- HLS Player -->
+  <div class="card">
+    <h2>5. HLS Playback (Backward-Compatible)</h2>
+    <video id="hlsVideo" autoplay controls playsinline muted></video>
+    <div class="row">
+      <button onclick="startHls()">Play HLS</button>
+      <button class="secondary" onclick="stopHls()">Stop</button>
+      <span id="hlsBadge" class="badge">idle</span>
+    </div>
+    <div id="hlsInfo" class="small"></div>
+  </div>
+</div>
+
+<!-- Recording, Control & Live Stats -->
+<div class="grid" style="margin-top:16px;">
+  <div class="card">
+    <h2>6. Recording &amp; Stream Control</h2>
+    <div class="row">
+      <button class="success" onclick="controlAction('record/start')">Start Recording</button>
+      <button class="danger" onclick="controlAction('record/stop')">Stop Recording</button>
+      <button class="secondary" onclick="controlAction('drop/publisher')">Drop Publisher</button>
+    </div>
+    <div class="row">
+      <label>Redirect stream to:</label>
+      <input id="redirectTarget" value="redirected_test" style="width:160px;">
+      <button class="secondary" onclick="redirectPublisher()">Redirect Publisher</button>
+    </div>
+    <pre id="controlOut">Control responses will appear here.</pre>
+  </div>
+
+  <div class="card">
+    <h2>7. Live Server Stats (/stat JSON)</h2>
+    <div class="row">
+      <button class="secondary" onclick="pollStats()">Refresh Now</button>
+      <label><input type="checkbox" id="autoPoll" checked> Auto-refresh (2s)</label>
+      <span id="statBadge" class="badge">polling</span>
+    </div>
+    <pre id="statOut">Loading /stat ...</pre>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+
+function getApp() {
+  const custom = $('customApp').value.trim();
+  return custom || $('appSelect').value;
+}
+function getStream() {
+  return $('streamKey').value.trim() || 'test';
+}
+function getRtmpPort() {
+  return $('rtmpPort').value.trim() || '1935';
+}
+
+function updateUrls() {
+  const host = window.location.hostname || 'localhost';
+  const origin = window.location.origin;
+  const app = encodeURIComponent(getApp());
+  const stream = encodeURIComponent(getStream());
+  const port = getRtmpPort();
+
+  $('obsWhipUrl').textContent = `${origin}/whip/${app}/${stream}`;
+  $('obsRtmpUrl').textContent = `rtmp://${host}:${port}/${app}  (Stream Key: ${getStream()})`;
+  $('whepUrlDisplay').textContent = `${origin}/whep/${app}/${stream}`;
+  $('flvUrlDisplay').textContent = `${origin}/flv?port=${port}&app=${app}&stream=${stream}`;
+  $('hlsUrlDisplay').textContent = `${origin}/hls/${stream}.m3u8`;
+}
+
+['appSelect', 'customApp', 'streamKey', 'rtmpPort'].forEach(id => {
+  $(id).addEventListener('input', updateUrls);
+  $(id).addEventListener('change', updateUrls);
+});
+updateUrls();
+
+function copyEl(id) {
+  const txt = $(id).textContent.split('  (')[0];
+  navigator.clipboard?.writeText(txt);
+}
+
+function setBadge(id, text, cls) {
+  const el = $(id);
+  el.textContent = text;
+  el.className = 'badge' + (cls ? ' ' + cls : '');
+}
+
+/* ===== Synthetic Stream Generator (Canvas + WebAudio) ===== */
+let synthCleanup = null;
+function createSyntheticStream() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 640;
+  canvas.height = 360;
+  const ctx = canvas.getContext('2d');
+  const colors = ['#fff', '#ff0', '#0ff', '#0f0', '#f0f', '#f00', '#00f', '#000'];
+  let frame = 0;
+
+  const timer = setInterval(() => {
+    const w = canvas.width / colors.length;
+    colors.forEach((c, i) => { ctx.fillStyle = c; ctx.fillRect(i * w, 0, w, canvas.height); });
+    ctx.fillStyle = 'rgba(0,0,0,0.72)';
+    ctx.fillRect(30, 120, 580, 120);
+    ctx.fillStyle = '#38bdf8';
+    ctx.font = 'bold 28px monospace';
+    ctx.fillText('nginx-http-webrtc-module WHIP', 55, 165);
+    ctx.fillStyle = '#fff';
+    ctx.font = '22px monospace';
+    ctx.fillText(`Frame: ${++frame}   ${new Date().toISOString().substr(11, 12)}`, 55, 208);
+  }, 33);
+
+  const vStream = canvas.captureStream(30);
+
+  let audioCtx = null;
+  try {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.frequency.value = 440;
+    gain.gain.value = 0.08;
+    const dest = audioCtx.createMediaStreamDestination();
+    osc.connect(gain);
+    gain.connect(dest);
+    osc.start();
+    dest.stream.getAudioTracks().forEach(t => vStream.addTrack(t));
+  } catch (e) {}
+
+  synthCleanup = () => {
+    clearInterval(timer);
+    if (audioCtx) audioCtx.close().catch(() => {});
+  };
+  return vStream;
+}
+
+/* ===== WHIP Publisher ===== */
+let whipPc = null, whipStream = null, whipLocation = null;
+
+async function startWhip() {
+  await stopWhip();
+  try {
+    setBadge('whipBadge', 'starting...', 'warn');
+    const src = $('pubSource').value;
+    if (src === 'synthetic') {
+      whipStream = createSyntheticStream();
+    } else if (src === 'camera') {
+      whipStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+    } else {
+      whipStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+    }
+    $('pubVideo').srcObject = whipStream;
+
+    whipPc = new RTCPeerConnection({ iceServers: [] });
+    whipStream.getTracks().forEach(track => whipPc.addTrack(track, whipStream));
+
+    whipPc.onconnectionstatechange = () => {
+      const st = whipPc.connectionState;
+      setBadge('whipBadge', st, st === 'connected' ? 'ok' : (st === 'failed' ? 'err' : 'warn'));
+    };
+
+    const offer = await whipPc.createOffer();
+    await whipPc.setLocalDescription(offer);
+
+    const url = `${window.location.origin}/whip/${encodeURIComponent(getApp())}/${encodeURIComponent(getStream())}`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/sdp' },
+      body: offer.sdp
+    });
+
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
+    }
+
+    whipLocation = resp.headers.get('Location');
+    const answerSdp = await resp.text();
+    await whipPc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+
+    $('btnStartWhip').disabled = true;
+    $('btnStopWhip').disabled = false;
+    $('whipInfo').textContent = `Session: ${whipLocation || '(none)'}`;
+  } catch (err) {
+    setBadge('whipBadge', 'error', 'err');
+    $('whipInfo').textContent = err.message;
+  }
+}
+
+async function stopWhip() {
+  if (whipLocation) {
+    fetch(whipLocation, { method: 'DELETE' }).catch(() => {});
+    whipLocation = null;
+  }
+  if (whipPc) { whipPc.close(); whipPc = null; }
+  if (whipStream) { whipStream.getTracks().forEach(t => t.stop()); whipStream = null; }
+  if (synthCleanup) { synthCleanup(); synthCleanup = null; }
+  $('pubVideo').srcObject = null;
+  $('btnStartWhip').disabled = false;
+  $('btnStopWhip').disabled = true;
+  setBadge('whipBadge', 'idle', '');
+}
+
+/* ===== WHEP Player ===== */
+let whepPc = null, whepLocation = null, whepStatsTimer = null;
+
+async function startWhep() {
+  await stopWhep();
+  try {
+    setBadge('whepBadge', 'connecting...', 'warn');
+    whepPc = new RTCPeerConnection({ iceServers: [] });
+    whepPc.addTransceiver('video', { direction: 'recvonly' });
+    whepPc.addTransceiver('audio', { direction: 'recvonly' });
+
+    const remoteStream = new MediaStream();
+    $('whepVideo').srcObject = remoteStream;
+    whepPc.ontrack = ev => {
+      remoteStream.addTrack(ev.track);
+      $('whepVideo').play().catch(() => {});
+    };
+
+    whepPc.oniceconnectionstatechange = () => {
+      const ist = whepPc.iceConnectionState;
+      $('whepInfo').textContent = `ICE: ${ist} | Conn: ${whepPc.connectionState}`;
+    };
+
+    whepPc.onconnectionstatechange = () => {
+      const st = whepPc.connectionState;
+      setBadge('whepBadge', st, st === 'connected' ? 'ok' : (st === 'failed' ? 'err' : 'warn'));
+    };
+
+    const offer = await whepPc.createOffer();
+    await whepPc.setLocalDescription(offer);
+
+    const url = `${window.location.origin}/whep/${encodeURIComponent(getApp())}/${encodeURIComponent(getStream())}`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/sdp' },
+      body: offer.sdp
+    });
+
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
+    }
+
+    whepLocation = resp.headers.get('Location');
+    const answerSdp = await resp.text();
+    await whepPc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+
+    $('btnStartWhep').disabled = true;
+    $('btnStopWhep').disabled = false;
+
+    whepStatsTimer = setInterval(async () => {
+      if (!whepPc) return;
+      const stats = await whepPc.getStats();
+      let info = [];
+      stats.forEach(r => {
+        if (r.type === 'inbound-rtp') {
+          info.push(`${r.kind}: ${r.packetsReceived || 0} pkts (${Math.round((r.bytesReceived || 0)/1024)} KB)`);
+        }
+      });
+      $('whepInfo').textContent = info.join(' | ') || `Session: ${whepLocation}`;
+    }, 1000);
+  } catch (err) {
+    setBadge('whepBadge', 'error', 'err');
+    $('whepInfo').textContent = err.message;
+  }
+}
+
+async function stopWhep() {
+  if (whepStatsTimer) { clearInterval(whepStatsTimer); whepStatsTimer = null; }
+  if (whepLocation) {
+    fetch(whepLocation, { method: 'DELETE' }).catch(() => {});
+    whepLocation = null;
+  }
+  if (whepPc) { whepPc.close(); whepPc = null; }
+  $('whepVideo').srcObject = null;
+  $('btnStartWhep').disabled = false;
+  $('btnStopWhep').disabled = true;
+  setBadge('whepBadge', 'idle', '');
+}
+
+/* ===== HTTP-FLV Player ===== */
+let flvPlayer = null;
+function startFlv() {
+  stopFlv();
+  if (!window.mpegts || !mpegts.isSupported()) {
+    setBadge('flvBadge', 'mpegts.js unavailable', 'err');
+    return;
+  }
+  const url = $('flvUrlDisplay').textContent;
+  flvPlayer = mpegts.createPlayer(
+    { type: 'flv', isLive: true, url },
+    { enableWorker: false, enableStashBuffer: false, liveBufferLatencyChasing: true }
+  );
+  flvPlayer.on(mpegts.Events.ERROR, (errType, errDetail) => {
+    setBadge('flvBadge', 'error', 'err');
+    $('flvInfo').textContent = `${errType}: ${errDetail}`;
+  });
+  flvPlayer.attachMediaElement($('flvVideo'));
+  flvPlayer.load();
+  flvPlayer.play().catch(e => { $('flvInfo').textContent = e.message; });
+  setBadge('flvBadge', 'playing', 'ok');
+  $('flvInfo').textContent = url;
+}
+function stopFlv() {
+  if (flvPlayer) { flvPlayer.destroy(); flvPlayer = null; }
+  setBadge('flvBadge', 'idle', '');
+}
+
+/* ===== HLS Player ===== */
+let hlsPlayer = null;
+function startHls() {
+  stopHls();
+  const url = $('hlsUrlDisplay').textContent;
+  const video = $('hlsVideo');
+  if (window.Hls && Hls.isSupported()) {
+    hlsPlayer = new Hls({ liveSyncDurationCount: 2 });
+    hlsPlayer.loadSource(url);
+    hlsPlayer.attachMedia(video);
+    hlsPlayer.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
+    setBadge('hlsBadge', 'playing', 'ok');
+  } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+    video.src = url;
+    video.play().catch(() => {});
+    setBadge('hlsBadge', 'native', 'ok');
+  } else {
+    setBadge('hlsBadge', 'hls.js unavailable', 'err');
+  }
+  $('hlsInfo').textContent = url;
+}
+function stopHls() {
+  if (hlsPlayer) { hlsPlayer.destroy(); hlsPlayer = null; }
+  $('hlsVideo').src = '';
+  setBadge('hlsBadge', 'idle', '');
+}
+
+/* ===== Control & Stats ===== */
+async function controlAction(action) {
+  const url = `/control/${action}?app=${encodeURIComponent(getApp())}&name=${encodeURIComponent(getStream())}`;
+  try {
+    const resp = await fetch(url);
+    const txt = await resp.text();
+    $('controlOut').textContent = `GET ${url}\nHTTP ${resp.status}\n${txt}`;
+  } catch (e) {
+    $('controlOut').textContent = e.message;
+  }
+}
+
+async function redirectPublisher() {
+  const newname = $('redirectTarget').value.trim();
+  const url = `/control/redirect/publisher?app=${encodeURIComponent(getApp())}&name=${encodeURIComponent(getStream())}&newname=${encodeURIComponent(newname)}`;
+  try {
+    const resp = await fetch(url);
+    const txt = await resp.text();
+    $('controlOut').textContent = `GET ${url}\nHTTP ${resp.status}\n${txt}`;
+  } catch (e) {
+    $('controlOut').textContent = e.message;
+  }
+}
+
+async function pollStats() {
+  try {
+    const resp = await fetch('/stat');
+    const data = await resp.json();
+    $('statOut').textContent = JSON.stringify(data, null, 2);
+    setBadge('statBadge', 'online', 'ok');
+  } catch (e) {
+    $('statOut').textContent = 'Error fetching /stat: ' + e.message;
+    setBadge('statBadge', 'error', 'err');
+  }
+}
+
+setInterval(() => { if ($('autoPoll').checked) pollStats(); }, 2000);
+pollStats();
+</script>
+</body>
+</html>

@@ -179,6 +179,7 @@ static ngx_str_t ngx_http_status_lines[] = {
 
 
 extern ngx_rtmp_live_proc_handler_t  ngx_rtmp_live_proc_handler;
+extern ngx_rtmp_live_proc_handler_t  ngx_rtmp_webrtc_proc_handler;
 static ngx_rtmp_live_proc_handler_t  ngx_http_flv_live_proc_handler = {
     NULL,
     NULL,
@@ -192,7 +193,8 @@ static ngx_rtmp_live_proc_handler_t  ngx_http_flv_live_proc_handler = {
 
 ngx_rtmp_live_proc_handler_t  *ngx_rtmp_live_proc_handlers[] = {
     &ngx_rtmp_live_proc_handler,
-    &ngx_http_flv_live_proc_handler
+    &ngx_http_flv_live_proc_handler,
+    &ngx_rtmp_webrtc_proc_handler
 };
 
 
@@ -1233,7 +1235,9 @@ ngx_http_flv_live_close_stream(ngx_rtmp_session_t *s,
         goto next;
     }
 
-    if (ctx->protocol == NGX_RTMP_PROTOCOL_RTMP) {
+    if (ctx->protocol == NGX_RTMP_PROTOCOL_RTMP ||
+        ctx->protocol == NGX_RTMP_PROTOCOL_WEBRTC)
+    {
         /* close RTMP live play */
         if (!ctx->publishing) {
             goto next;

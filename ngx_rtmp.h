@@ -229,7 +229,8 @@ typedef struct {
 
 enum {
     NGX_RTMP_PROTOCOL_RTMP = 0,
-    NGX_RTMP_PROTOCOL_HTTP
+    NGX_RTMP_PROTOCOL_HTTP,
+    NGX_RTMP_PROTOCOL_WEBRTC
 };
 
 
@@ -377,6 +378,9 @@ struct ngx_rtmp_session_s {
     unsigned                       server_changed:1;
     unsigned                       notify_connect:1;
     unsigned                       notify_play:1;
+    unsigned                       webrtc:1;
+
+    ngx_str_t                      webrtc_redirect_url;
 
     /* input stream 0 (reserved by RTMP spec)
      * is used as free chain link */

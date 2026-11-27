@@ -1,419 +1,423 @@
-# nginx-http-flv-module
+# nginx-http-webrtc-module
 
-![nginx-http-flv-module workflow](https://github.com/winshining/nginx-http-flv-module/actions/workflows/nginx-http-flv-module.yml/badge.svg?branch=master)
+A full-featured NGINX media streaming module based on [`winshining/nginx-http-flv-module`](https://github.com/winshining/nginx-http-flv-module) (originally forked from [`arut/nginx-rtmp-module`](https://github.com/arut/nginx-rtmp-module)).
 
-A media streaming server based on [nginx-rtmp-module](https://github.com/arut/nginx-rtmp-module).
-
-[中文说明](https://github.com/winshining/nginx-http-flv-module/blob/master/README.CN.md).
-
-Donate if you like this module. Many thanks to you!
-
-<a href="https://www.paypal.me/ShingWong" target="_blank"><img src="https://www.paypalobjects.com/digitalassets/c/website/marketing/apac/C2/logos-buttons/optimize/44_Grey_PayPal_Pill_Button.png" alt="PayPal" /></a>
+It preserves **100% backward compatibility** with every directive and feature from `nginx-rtmp-module` and `nginx-http-flv-module` (RTMP, HTTP-FLV, HLS, MPEG-DASH, GOP caching, virtual hosts, recording, relaying, `on_*` HTTP callbacks/redirects, `/stat` XML/JSON, `/control`, `exec`, and `rtmp_auto_push`), while adding **bidirectional WebRTC (WHIP ingest + WHEP egress)** and seamless **`RTMP <-> WebRTC`** bridging.
 
 ### Credits
 
-* Igor Sysoev, the creator of [NGINX](http://nginx.org).
+* Igor Sysoev, the creator of [NGINX](https://nginx.org).
+* Roman Arutyunyan, creator of [nginx-rtmp-module](https://github.com/arut/nginx-rtmp-module).
+* Winshining, creator of [nginx-http-flv-module](https://github.com/winshining/nginx-http-flv-module).
+* Contributors — see [AUTHORS](AUTHORS) for details.
 
-* Roman Arutyunyan, who created [nginx-rtmp-module](https://github.com/arut/nginx-rtmp-module).
-
-* Contributors, refer to [AUTHORS](https://github.com/winshining/nginx-http-flv-module/blob/master/AUTHORS) for details.
+---
 
 ## Features
 
-* All features [nginx-rtmp-module](https://github.com/arut/nginx-rtmp-module) provides.
+* All features provided by [nginx-rtmp-module](https://github.com/arut/nginx-rtmp-module) and [nginx-http-flv-module](https://github.com/winshining/nginx-http-flv-module).
+* Feature comparison:
 
-* Other features provided by nginx-http-flv-module vs [nginx-rtmp-module](https://github.com/arut/nginx-rtmp-module):
+| Features | nginx-http-webrtc-module | nginx-http-flv-module | nginx-rtmp-module | Remarks |
+| :-- | :-: | :-: | :-: | :-- |
+| **WebRTC Ingest (WHIP, RFC 9725)** | √ | x | x | OBS Studio, browsers, FFmpeg, GStreamer |
+| **WebRTC Egress (WHEP)** | √ | x | x | Ultra-low-latency browser playback |
+| **Bidirectional `RTMP <-> WebRTC` Bridge** | √ | x | x | Shared per-stream H.264 packetizer & `AAC <-> Opus` transcoder |
+| **`WebRTC -> WebRTC` Fast-Path** | √ | x | x | Direct RTP forwarding (zero double audio transcoding) |
+| **RTCP NACK & Periodic Compound PLI** | √ | x | x | Loss recovery, instant viewer joins, clean HLS/recording keyframes |
+| **Multi-App WebRTC & Recording** | √ | x | x | Full `record` + `/control/record/*` support for WHIP streams |
+| **WebRTC `on_*` Callbacks & Redirects** | √ | x | x | `on_connect`/`on_publish`/`on_play`/`on_*_done`/`on_update` + `307` passthrough |
+| HTTP-FLV (HTTP/1.x for play) | √ | √ | x | HTTPS-FLV and chunked response supported |
+| HLS & MPEG-DASH | √ | √ | √ | Works from both RTMP and WHIP publishers |
+| GOP cache | √ | √ | x | Works for HTTP-FLV/RTMP viewers watching RTMP or WHIP streams |
+| Virtual Host | √ | √ | x | |
+| Omit `listen` directive | √ | √ | Partial | At least one `listen` directive is required |
+| Audio-only support for RTMP/HTTP-FLV | √ | √ | Partial | Requires `wait_video off` / `wait_key off` |
+| Single-track support for HLS | √ | √ | x | |
+| `reuseport` support | √ | √ | x | |
+| Timer for access log | √ | √ | x | |
+| JSON & XML statistics (`/stat`) | √ | √ | XML only | Reports `rtmp`, `http-flv`, and `webrtc` client protocols |
+| Statistics for recordings | √ | √ | x | |
+| Timeout for play connections | √ | √ | x | |
 
-|         Features                   | nginx-http-flv-module | nginx-rtmp-module |                    Remarks                     |
-| :--------------------------------: | :-------------------: | :---------------: | :--------------------------------------------: |
-|    HTTP-FLV (HTTP/1.x for play)    |           √           |         x         |    HTTPS-FLV and chunked response supported    |
-|             GOP cache              |           √           |         x         |                                                |
-|            Virtual Host            |           √           |         x         |                                                |
-|      Omit `listen` directive       |           √           |    See remarks    | There MUST be at least one `listen` directive  |
-|Audio-only support for RTMP/HTTP-FLV|           √           |    See remarks    | Won't work if `wait_video` or `wait_key` is on |
-|    Single-track support for HLS    |           √           |         x         |                                                |
-|        `reuseport` support         |           √           |         x         |                                                |
-|        Timer for access log        |           √           |         x         |                                                |
-|       JSON style statistics        |           √           |         x         |                                                |
-|     Statistics for recordings      |           √           |         x         |                                                |
-|     Independent of endianness      |           √           |    See remarks    |   Partially supported in branch `big-endian`   |
-|    Timeout for play connections    |           √           |         x         |                                                |
+---
 
-## Compatibility
+## Compatibility & Supported Clients
 
-The [NGINX](http://nginx.org) version **SHOULD** be equal to or greater than 1.2.6, the compatibility with other versions is unknown.
+* **NGINX Version**: Verified against **NGINX 1.31.9** for both **static** (`--add-module`) and **dynamic** (`--add-dynamic-module`) compilation. (Dynamic modules require NGINX >= 1.9.11.)
+* **Operating Systems**: Linux / WSL2 (recommended), FreeBSD, macOS.
+* **Publishers**: [OBS Studio](https://obsproject.com) (WHIP & RTMP), modern WebRTC browsers (Chrome, Firefox, Safari, Edge), [FFmpeg](https://ffmpeg.org), GStreamer.
+* **Players**: Any WebRTC browser (WHEP), [mpegts.js](https://github.com/xqq/mpegts.js) / [flv.js](https://github.com/Bilibili/flv.js) (HTTP-FLV), [hls.js](https://github.com/video-dev/hls.js) / Safari (HLS), [VLC](https://www.videolan.org) (RTMP & HTTP-FLV), `ffplay`.
 
-## Systems supported
+---
 
-* Linux (recommended) / FreeBSD / MacOS / Windows (limited).
+## Prerequisites & Required Dependencies
 
-## Players supported
+Building `nginx-http-webrtc-module` requires `pkg-config`, **OpenSSL**, **`libsrtp2`**, **`libopus`**, and FFmpeg (**`libavcodec`**, **`libswresample`**, **`libavutil`**). `./configure` verifies these packages via `pkg-config` and aborts with install instructions if any are missing.
 
-* [VLC](http://www.videolan.org) (RTMP & HTTP-FLV) / [OBS](https://obsproject.com) (RTMP & HTTP-FLV) / [JW Player](https://www.jwplayer.com) (RTMP) / [flv.js](https://github.com/Bilibili/flv.js) (HTTP-FLV).
+### Ubuntu / Debian / WSL
 
-### Note
+```bash
+sudo apt-get update && sudo apt-get install -y \
+  build-essential pkg-config libpcre2-dev zlib1g-dev libssl-dev \
+  libsrtp2-dev libopus-dev libavcodec-dev libswresample-dev libavutil-dev
+```
 
-* [Flash player](https://www.adobe.com/products/flashplayer.html) will be no longer supported officially by Adobe after December 31, 2020, refer to [Adobe Flash Player EOL General Information Page](https://www.adobe.com/products/flashplayer/end-of-life.html) for details. Plugins that use flash player won't work after the major browsers subsequently remove flash player.
+### Fedora / RHEL
 
-* [flv.js](https://github.com/Bilibili/flv.js) can only run with browsers that support [Media Source Extensions](https://www.w3.org/TR/media-source).
+```bash
+sudo dnf install -y \
+  gcc make pkgconf-pkg-config pcre2-devel zlib-devel openssl-devel \
+  libsrtp-devel opus-devel ffmpeg-free-devel
+```
 
-## Prerequisites
+### Alpine Linux
 
-* GNU make for activating compiler on Unix-like systems to compile software.
+```bash
+apk add build-base pkgconf pcre2-dev zlib-dev openssl-dev libsrtp-dev opus-dev ffmpeg-dev
+```
 
-* GCC for compilation on Unix-like systems or MSVC for compilation on Windows.
+### Arch Linux
 
-* GDB for debug on Unix-like systems.
+```bash
+sudo pacman -S base-devel pkgconf pcre2 zlib openssl libsrtp opus ffmpeg
+```
 
-* [FFmpeg](http://ffmpeg.org) or [OBS](https://obsproject.com) for publishing media streams.
+### macOS (Homebrew)
 
-* [VLC](http://www.videolan.org) (recommended) or [flv.js](https://github.com/Bilibili/flv.js) (recommended) for playing media streams.
+```bash
+brew install pkg-config pcre2 openssl srtp opus ffmpeg
+```
 
-* [PCRE](http://www.pcre.org) for NGINX if regular expressions needed.
-
-* [OpenSSL](https://www.openssl.org) for NGINX if encrypted access needed.
-
-* [zlib](http://www.zlib.net) for NGINX if compression needed.
+---
 
 ## Build
 
-### Note
+> **Note**: `nginx-http-webrtc-module` includes all functionality from `nginx-rtmp-module` and `nginx-http-flv-module`. **Do not** compile it alongside either of those modules.
 
-nginx-http-flv-module has all features that [nginx-rtmp-module](https://github.com/arut/nginx-rtmp-module) provides, so **DON'T** compile nginx-http-flv-module along with [nginx-rtmp-module](https://github.com/arut/nginx-rtmp-module).
+Download and extract [NGINX](https://nginx.org) (e.g. `1.31.9`), then run `./configure` from the NGINX source directory.
 
-### On Windows
+### Static Module Build (`--add-module`)
 
-For details about build steps, please refer to [Building nginx on the Win32 platform with Visual C](http://nginx.org/en/docs/howto_build_on_win32.html), and don't forget to add `--add-module=/path/to/nginx-http-flv-module` in `Run configure script` step.
+```bash
+curl -fSLO https://nginx.org/download/nginx-1.31.9.tar.gz
+tar -xzf nginx-1.31.9.tar.gz
+cd nginx-1.31.9
 
-#### Note
+./configure \
+  --with-http_ssl_module \
+  --with-threads \
+  --add-module=/path/to/nginx-http-webrtc-module
 
-If some compilers which do not support x64 perfectly, VS2010 for example, are used to compile the module, please make sure that the default settings are used (target machine type x86).
+make -j$(nproc)
+sudo make install
+```
 
-### On Unix-like systems
+### Dynamic Module Build (`--add-dynamic-module`)
 
-Download [NGINX](http://nginx.org) and nginx-http-flv-module.
+```bash
+./configure \
+  --with-http_ssl_module \
+  --with-threads \
+  --add-dynamic-module=/path/to/nginx-http-webrtc-module
 
-Uncompress them.
+make -j$(nproc)
+sudo make install
+```
 
-cd to NGINX source directory & run this:
+For dynamic builds, load the module at the top of `nginx.conf` (before `events {}`):
 
-#### Compile the module into [NGINX](http://nginx.org)
+```nginx
+load_module modules/ngx_http_webrtc_module.so;
+```
 
-    ./configure --add-module=/path/to/nginx-http-flv-module
-    make
-    make install
-
-or
-
-#### Compile the module as a dynamic module
-
-    ./configure --add-dynamic-module=/path/to/nginx-http-flv-module
-    make
-    make install
-
-#### Note
-
-If the module is compiled as a dynamic module, the [NGINX](http://nginx.org) version **MUST** be equal to or greater than 1.9.11.
+---
 
 ## Usage
 
-For details of usages of [nginx-rtmp-module](https://github.com/arut/nginx-rtmp-module), please refer to [README.md](https://github.com/arut/nginx-rtmp-module/blob/master/README.md).
-
 ### Publish
 
-For simplicity, transcoding is not used (so **-c copy** is used):
+#### via WebRTC (WHIP — RFC 9725)
 
-    ffmpeg -re -i MEDIA_FILE_NAME -c copy -f flv rtmp://example.com[:port]/appname/streamname
+Both REST path URLs and `flv_live`-style query-parameter URLs are supported:
 
-#### Note
+* REST path: `http://example.com[:port]/whip/<app>/<stream>` (or `/whip/<stream>` when `webrtc_app` is set)
+* Query params: `http://example.com[:port]/whip?app=<app>&stream=<stream>[&port=1935]`
 
-Some legacy versions of [FFmpeg](http://ffmpeg.org) don't support the option `-c copy`, the options `-vcodec copy -acodec copy` can be used instead.
+In **OBS Studio**:
+* **Settings → Stream → Service**: `WHIP`
+* **Server**: `http://example.com:8080/whip/live/mystream`
+* **Bearer Token**: *(optional, or append `?token=...` query parameters for `on_publish`)*
 
-The `appname` is used to match an application block in rtmp block (see below for details).
-
-The `streamname` can be specified at will but can **NOT** be omitted.
-
-The **default port for RTMP** is **1935**, if some other ports were used, `:port` must be specified.
-
-### Play
-
-#### via HTTP-FLV
-
-    http://example.com[:port]/dir?[port=xxx&]app=appname&stream=streamname
-
-#### Note
-
-* If [ffplay](http://www.ffmpeg.org/ffplay.html) is used in command line to play the stream, the url above **MUST** be enclosed by quotation marks, or arguments in url will be discarded (some shells not so smart will interpret "&" as "run in background").
-
-* If [flv.js](https://github.com/Bilibili/flv.js) is used to play the stream, make sure that the published stream is encoded properly, for [flv.js](https://github.com/Bilibili/flv.js) supports **ONLY H.264 encoded video and AAC/MP3 encoded audio**.
-
-The `dir` is used to match location blocks in http block (see below for details).
-
-The **default port for HTTP** is **80**, if some other ports were used, `:port` must be specified.
-
-The **default port for RTMP** is **1935**, if some other ports were used, `port=xxx` must be specified.
-
-The value of `app` (appname) is used to match an application block, but if the requested `app` appears in several server blocks and those blocks have the same address and port configuration, host name matches `server_name` directive will be additionally used to identify the requested application block, otherwise the first one is matched.
-
-The value of `stream` (streamname) is used to match the name of published stream.
-
-#### Example
-
-Assume that `listen` directive specified in `http` block is:
-
-    http {
-        ...
-        server {
-            listen 8080; #not default port 80
-            ...
-
-            location /live {
-                flv_live on;
-            }
-        }
-    }
-
-And `listen` directive specified in `rtmp` block is:
-
-    rtmp {
-        ...
-        server {
-            listen 1985; #not default port 1935
-            ...
-
-            application myapp {
-                live on;
-            }
-        }
-    }
-
-And the name of published stream is `mystream`, then the url of playback based on HTTP is:
-
-    http://example.com:8080/live?port=1985&app=myapp&stream=mystream
-
-#### Note
-
-Since some players don't support HTTP chunked transmission, it's better to specify `chunked_transfer_encoding off;` in location where `flv_live on;` is specified in this case, or play will fail.
+WHIP ingest automatically bridges H.264 video and Opus audio (`Opus -> AAC`) onto the internal RTMP bus, so a single WHIP publisher simultaneously feeds **WHEP**, **HTTP-FLV**, **RTMP**, **HLS**, **MPEG-DASH**, **Recording**, and **RTMP `push` relays**.
 
 #### via RTMP
 
-    rtmp://example.com[:port]/appname/streamname
+```bash
+ffmpeg -re -i input.mp4 -c copy -f flv rtmp://example.com[:port]/appname/streamname
+```
 
-#### via HLS
+> **Tip for `RTMP -> WebRTC`**: Browsers decode WebRTC H.264 best without B-frames. When publishing over RTMP (e.g. from OBS or FFmpeg) for WHEP playback, configure x264 `tune=zerolatency` or `bframes=0`. You can also control B-frame handling via `webrtc_bframe_mode warn|pass|drop;`.
 
-    http://example.com[:port]/dir/streamname.m3u8
+### Play
 
-#### via DASH
+#### via WebRTC (WHEP)
 
-    http://example.com[:port]/dir/streamname.mpd
+* REST path: `http://example.com[:port]/whep/<app>/<stream>`
+* Query params: `http://example.com[:port]/whep?app=<app>&stream=<stream>[&port=1935]`
 
-## Sample Pictures
+Works seamlessly whether the publisher connected via **WHIP** (direct RTP fast-path) or **RTMP** (H.264 AVCC → RTP + `AAC -> Opus` transcoding).
 
-### RTMP ([JW Player](https://www.jwplayer.com)) & HTTP-FLV ([VLC](http://www.videolan.org))
+#### via HTTP-FLV
 
-![RTMP & HTTP-FLV](samples/jwplayer_vlc.png)
+```text
+http://example.com[:port]/flv?[port=1935&]app=appname&stream=streamname
+```
 
-### HTTP-FLV ([flv.js](https://github.com/Bilibili/flv.js))
+* When using `ffplay`, quote the URL so the shell does not interpret `&`.
+* If a player does not support HTTP chunked encoding, set `chunked_transfer_encoding off;` inside the `flv_live` location.
 
-![HTTP-FLV](samples/flv.js.png)
+#### via RTMP
 
-## Example nginx.conf
+```text
+rtmp://example.com[:port]/appname/streamname
+```
 
-### Note
+#### via HLS / MPEG-DASH
 
-The directives `rtmp_auto_push`, `rtmp_auto_push_reconnect` and `rtmp_socket_dir` will not function on Windows except on Windows 10 17063 and later versions, because `relay` in multiple processes mode needs help of Unix domain socket, please refer to [Unix domain socket on Windows 10](https://blogs.msdn.microsoft.com/commandline/2017/12/19/af_unix-comes-to-windows) for details.
+```text
+http://example.com[:port]/hls/streamname.m3u8
+http://example.com[:port]/dash/streamname.mpd
+```
 
-It's better to specify the directive `worker_processes` as 1, because `ngx_rtmp_stat_module` may not get statistics from a specified worker process in multi-processes mode, for HTTP requests are randomly distributed to worker processes. `ngx_rtmp_control_module` has the same problem. The problem can be optimized by this patch [per-worker-listener](https://github.com/arut/nginx-patches/blob/master/per-worker-listener).
+---
 
-In addtion, `vhost` feature is OK in single process mode but not perfect in multi-processes mode yet, waiting to be fixed. For example, the following configuration is OK in multi-processes mode:
+## Recording, Callbacks (`on_*`), and Redirecting
 
-    rtmp {
-        ...
-        server {
-            listen 1935;
-            server_name domain_name;
+### Recording
 
-            application myapp {
-                ...
+All `ngx_rtmp_record_module` directives (`record all|video|audio|manual`, `record_path`, `record_suffix`, `record_unique`, `record_max_size`, `record_interval`, `on_record_done`) and `/control/record/start|stop` work identically for both **RTMP** and **WHIP** publishers. When recording starts on a WHIP stream, the module immediately sends a compound RTCP `RR + PLI` request to the publisher so an IDR keyframe is captured without delay.
+
+### `on_*` HTTP Callbacks & Redirects
+
+WebRTC sessions execute through the full `ngx_rtmp_notify_module` pipeline:
+
+| Directive | Behavior with WebRTC (WHIP / WHEP) |
+| :--- | :--- |
+| `on_connect` | Runs on WHIP/WHEP `POST`; `2xx` allows, `4xx/5xx` returns HTTP `403`, `3xx` with `Location: <new_app>` switches application. |
+| `on_publish` | Runs on WHIP `POST`; `2xx` returns `201 Created` + SDP answer, `4xx/5xx` returns `403`, `3xx` rewrites stream name (`Location: <name>`), starts RTMP push (`Location: rtmp://...`), or returns HTTP `307 Temporary Redirect` (`Location: http(s)://...` when `webrtc_redirect_passthrough on;`). |
+| `on_play` | Runs on WHEP `POST`; same allow (`2xx`), reject (`403`), stream rename (`3xx`), RTMP pull (`rtmp://...`), and HTTP `307` passthrough (`http(s)://...`) semantics. |
+| `on_publish_done` / `on_play_done` / `on_done` / `on_disconnect` | Fires when the session ends via `DELETE`, `webrtc_timeout`, DTLS close, or `/control/drop`. |
+| `on_record_done` | Fires when a WHIP or RTMP recording closes, with `recorder`, `name`, and `path`. |
+| `on_update` | Periodically polls (`notify_update_timeout`, `notify_update_strict`) and tears down the WebRTC session if rejected. |
+
+Callbacks receive `flashver=webrtc-whip 1.0` (WHIP) or `flashver=webrtc-whep 1.0` (WHEP), client IP in `addr`, and all query parameters from the WHIP/WHEP request URL. `notify_method` (`get`/`post`), `notify_relay_redirect`, and `notify_no_resolve` are all honored.
+
+---
+
+## WebRTC Configuration Directives
+
+### `rtmp` / `server` / `application` Context
+
+| Directive | Context | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `webrtc on\|off;` | `rtmp`, `server`, `application` | `off` | Enable WebRTC ingest and egress for an application. |
+| `webrtc_udp_port <port>;` | `rtmp` | `8000` | Base UDP media port. Worker `W` binds `port + W` to prevent cross-worker UDP misrouting. |
+| `webrtc_candidate_ip <ip\|auto>;` | `rtmp` | `auto` | Public/LAN IPv4 address advertised in the SDP ICE-Lite host candidate. |
+| `webrtc_dtls_cert <path>;` | `rtmp` | *(ephemeral)* | Optional PEM certificate for DTLS (auto-generates an ECDSA P-256 cert per worker if omitted). |
+| `webrtc_dtls_key <path>;` | `rtmp` | *(ephemeral)* | Optional PEM private key for DTLS. |
+| `webrtc_timeout <time>;` | `rtmp` | `15s` | Idle UDP session timeout before auto-closing the stream. |
+| `webrtc_nack on\|off;` | `rtmp` | `on` | Enable RFC 4585 RTCP NACK packet-loss retransmission. |
+| `webrtc_nack_buffer_size <n>;` | `rtmp` | `512` | Per-viewer RTP packet buffer size for NACK retransmission. |
+| `webrtc_max_sessions <n>;` | `rtmp` | `256` | Maximum concurrent WebRTC sessions per worker (`0` = unlimited). |
+| `webrtc_audio_transcode on\|off;` | `rtmp`, `server`, `application` | `on` | Enable shared per-stream bidirectional `AAC <-> Opus` transcoding. |
+| `webrtc_bframe_mode warn\|pass\|drop;` | `rtmp`, `server`, `application` | `warn` | Handling of RTMP H.264 B-frames (`CompositionTime != 0`). |
+| `webrtc_wait_key on\|off;` | `rtmp`, `server`, `application` | `on` | Wait for an IDR keyframe before sending video to newly joined WHEP viewers. |
+| `webrtc_keyframe_interval <time>;` | `rtmp`, `server`, `application` | `2s` | Interval for sending compound RTCP `RR + PLI` keyframe requests to WHIP publishers (ensures smooth HLS segments, recording, and quick viewer joins). |
+
+### `http` / `location` Context
+
+| Directive | Context | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `whip_live on\|off;` | `location` | `off` | Enable WHIP ingest endpoint (`POST`/`PATCH`/`DELETE`/`OPTIONS`). |
+| `whep_live on\|off;` | `location` | `off` | Enable WHEP egress endpoint (`POST`/`PATCH`/`DELETE`/`OPTIONS`). |
+| `webrtc_app <name>;` | `http`, `server`, `location` | `""` | Default RTMP application name when omitted from the request URL. |
+| `webrtc_port <port>;` | `http`, `server`, `location` | `1935` | Target RTMP `server` block port. |
+| `webrtc_cors on\|off;` | `http`, `server`, `location` | `on` | Emit WHIP/WHEP CORS headers (`Location`, `ETag`, `Accept-Patch`). |
+| `webrtc_cors_origin <origin>;` | `http`, `server`, `location` | `"*"` | Value emitted in `Access-Control-Allow-Origin` when `webrtc_cors` is `on`. |
+| `webrtc_redirect_passthrough on\|off;` | `http`, `server`, `location` | `on` | Return HTTP `307` when `on_publish`/`on_play` returns an `http(s)://` `Location`. |
+
+For all existing RTMP, HTTP-FLV, HLS, DASH, GOP cache, record, relay, exec, and stat directives, refer to the original [nginx-rtmp-module directives documentation](https://github.com/arut/nginx-rtmp-module/wiki/Directives).
+
+---
+
+## Example `nginx.conf`
+
+> **Worker Process Note**: Setting `worker_processes 1;` is recommended when using `/stat`, `/control`, and WebRTC on a single UDP port (`webrtc_udp_port`). With multiple workers (`worker_processes N;`), worker `W` listens on UDP `webrtc_udp_port + W`, so ensure all `N` UDP ports are open in your firewall and consider `rtmp_auto_push on;` for cross-worker RTMP distribution.
+
+```nginx
+worker_processes  1;
+
+# Required only for dynamic builds (--add-dynamic-module):
+# load_module modules/ngx_http_webrtc_module.so;
+
+error_log logs/error.log info;
+
+events {
+    worker_connections 4096;
+}
+
+http {
+    include       mime.types;
+    default_type  application/octet-stream;
+    keepalive_timeout 65;
+
+    server {
+        listen 8080;
+
+        # WebRTC WHIP Ingest (POST /whip/<app>/<stream> or /whip?app=...&stream=...)
+        location /whip {
+            whip_live on;
+            webrtc_app live;
+            webrtc_port 1935;
+            webrtc_cors on;
+            webrtc_redirect_passthrough on;
+        }
+
+        # WebRTC WHEP Egress (POST /whep/<app>/<stream> or /whep?app=...&stream=...)
+        location /whep {
+            whep_live on;
+            webrtc_app live;
+            webrtc_port 1935;
+            webrtc_cors on;
+            webrtc_redirect_passthrough on;
+        }
+
+        # Backward-compatible HTTP-FLV playback
+        location /flv {
+            flv_live on;
+            chunked_transfer_encoding on;
+            add_header 'Access-Control-Allow-Origin' '*';
+        }
+
+        # HLS playback
+        location /hls {
+            types {
+                application/vnd.apple.mpegurl m3u8;
+                video/mp2t ts;
             }
+            root /tmp;
+            add_header 'Cache-Control' 'no-cache';
+            add_header 'Access-Control-Allow-Origin' '*';
+        }
+
+        # MPEG-DASH playback
+        location /dash {
+            root /tmp;
+            add_header 'Cache-Control' 'no-cache';
+            add_header 'Access-Control-Allow-Origin' '*';
+        }
+
+        # Statistics (JSON or XML)
+        location /stat {
+            rtmp_stat all;
+            rtmp_stat_format json;
+            # Restrict access in production:
+            # allow 127.0.0.1;
+            # deny all;
+        }
+
+        # Control API (/control/record/start|stop, /control/drop/*, /control/redirect/*)
+        location /control {
+            rtmp_control all;
+            # Restrict access in production:
+            # allow 127.0.0.1;
+            # deny all;
         }
     }
+}
 
-While the following configuration doesn't work properly for play requests distinated to the second `server` (whether port is 1935 or not) of non-publisher worker processes:
+rtmp {
+    out_queue           4096;
+    out_cork            8;
+    max_streams         128;
+    timeout             15s;
+    drop_idle_publisher 15s;
 
-    rtmp {
-        ...
-        server {
-            listen 1935;
-            server_name 1st_domain_name;
+    # Global WebRTC media settings
+    webrtc_udp_port         8000;
+    webrtc_candidate_ip     auto;   # Set to your public IP on cloud/NAT hosts
+    webrtc_timeout          15s;
+    webrtc_nack             on;
+    webrtc_nack_buffer_size 512;
 
-            application myapp {
-                ...
-            }
+    server {
+        listen 1935;
+
+        application live {
+            live on;
+            gop_cache on;
+
+            # Enable WebRTC ingest & egress
+            webrtc on;
+            webrtc_audio_transcode on;
+            webrtc_bframe_mode warn;
+            webrtc_wait_key on;
+            webrtc_keyframe_interval 2s;
+
+            # Simultaneous HLS output (works for both RTMP and WHIP publishers)
+            hls on;
+            hls_path /tmp/hls;
+            hls_fragment 2s;
+            hls_playlist_length 12s;
+
+            # Manual recording via /control/record/start & /control/record/stop
+            record all manual;
+            record_path /tmp/rec;
+            record_unique on;
+
+            # Optional auth/redirect webhooks:
+            # on_publish http://127.0.0.1:9000/auth/publish;
+            # on_play    http://127.0.0.1:9000/auth/play;
+            # on_record_done http://127.0.0.1:9000/hooks/record_done;
         }
 
-        server {
-            listen 1945;
-            server_name 2nd_domain_name;
-
-            application myapp {
-                ...
-            }
-        }
-    }
-
-If [NGINX](http://nginx.org) is running in muti-processes mode and socket option `SO_REUSEPORT` is supported by platform, adding option `reuseport` for the directive `listen` will resolve the thundering herd problem.
-
-    rtmp {
-        ...
-
-        server {
-            listen 1935 reuseport;
-            ...
-        }
-    }
-
-### Example configuration
-
-    worker_processes  1; #should be 1 for Windows, for it doesn't support Unix domain socket
-    #worker_processes  auto; #from versions 1.3.8 and 1.2.5
-
-    #worker_cpu_affinity  0001 0010 0100 1000; #only available on FreeBSD and Linux
-    #worker_cpu_affinity  auto; #from version 1.9.10
-
-    error_log logs/error.log error;
-
-    #if the module is compiled as a dynamic module and features relevant
-    #to RTMP are needed, the command below MUST be specified and MUST be
-    #located before events directive, otherwise the module won't be loaded
-    #or will be loaded unsuccessfully when NGINX is started
-
-    #load_module modules/ngx_http_flv_live_module.so;
-
-    events {
-        worker_connections  4096;
-    }
-
-    http {
-        include       mime.types;
-        default_type  application/octet-stream;
-
-        keepalive_timeout  65;
-
-        server {
-            listen       80;
-
-            location / {
-                root   /var/www;
-                index  index.html index.htm;
-            }
-
-            error_page   500 502 503 504  /50x.html;
-            location = /50x.html {
-                root   html;
-            }
-
-            location /live {
-                flv_live on; #open flv live streaming (subscribe)
-                chunked_transfer_encoding  on; #open 'Transfer-Encoding: chunked' response
-
-                add_header 'Access-Control-Allow-Origin' '*'; #add additional HTTP header
-                add_header 'Access-Control-Allow-Credentials' 'true'; #add additional HTTP header
-            }
-
-            location /hls {
-                types {
-                    application/vnd.apple.mpegurl m3u8;
-                    video/mp2t ts;
-                }
-
-                root /tmp;
-                add_header 'Cache-Control' 'no-cache';
-            }
-
-            location /dash {
-                root /tmp;
-                add_header 'Cache-Control' 'no-cache';
-            }
-
-            location /stat {
-                #configuration of streaming & recording statistics
-
-                rtmp_stat all;
-                rtmp_stat_stylesheet stat.xsl;
-            }
-
-            location /stat.xsl {
-                root /var/www/rtmp; #specify in where stat.xsl located
-            }
-
-            #if JSON style stat needed, no need to specify
-            #stat.xsl but a new directive rtmp_stat_format
-
-            #location /stat {
-            #    rtmp_stat all;
-            #    rtmp_stat_format json;
-            #}
-
-            location /control {
-                rtmp_control all; #configuration of control module of rtmp
-            }
+        application secondary {
+            live on;
+            gop_cache on;
+            webrtc on;
+            record all;
+            record_path /tmp/rec;
+            record_unique on;
         }
     }
+}
+```
 
-    rtmp_auto_push on;
-    rtmp_auto_push_reconnect 1s;
-    rtmp_socket_dir /tmp;
+---
 
-    rtmp {
-        out_queue           4096;
-        out_cork            8;
-        max_streams         128;
-        timeout             15s;
-        drop_idle_publisher 15s;
+## Testing Console & Automated Verification
 
-        log_interval 5s; #interval used by log module to log in access.log, it is very useful for debug
-        log_size     1m; #buffer size used by log module to log in access.log
+A browser testing console (with OBS WHIP/RTMP helpers, browser WHIP publisher, side-by-side WHEP / HTTP-FLV / HLS players, `/control` buttons, and live `/stat` viewer) is included in [`test/webrtc/`](test/webrtc/):
 
-        server {
-            listen 1935;
-            server_name www.test.*; #for suffix wildcard matching of virtual host name
+```bash
+./test/webrtc/run_test.sh
+```
 
-            application myapp {
-                live on;
-                gop_cache on; #open GOP cache for reducing the wating time for the first picture of video
-            }
+Then open **`http://localhost:8080/`** in your browser.
 
-            application hls {
-                live on;
-                hls on;
-                hls_path /tmp/hls;
-            }
+To run the automated end-to-end verification suite against both the static and dynamic NGINX builds:
 
-            application dash {
-                live on;
-                dash on;
-                dash_path /tmp/dash;
-            }
-        }
+```bash
+python3 test/webrtc/e2e_verify.py
+```
 
-        server {
-            listen 1935;
-            server_name *.test.com; #for prefix wildcard matching of virtual host name
+---
 
-            application myapp {
-                live on;
-                gop_cache on; #open GOP cache for reducing the wating time for the first picture of video
-            }
-        }
+## Production Security Recommendations
 
-        server {
-            listen 1935;
-            server_name www.test.com; #for completely matching of virtual host name
-
-            application myapp {
-                live on;
-                gop_cache on; #open GOP cache for reducing the wating time for the first picture of video
-            }
-        }
-    }
+* **Serve WHIP/WHEP over HTTPS**: Always put `/whip` and `/whep` behind TLS (`listen 443 ssl;`) in production so SDP credentials (`ice-ufrag`, `ice-pwd`, DTLS fingerprints) and bearer tokens cannot be intercepted in transit.
+* **Authenticate Publishers & Viewers**: Configure `on_publish` / `on_play` (or NGINX `auth_request`) and rate-limiting (`limit_req_zone`) on `/whip` and `/whep`.
+* **Lock Down `/control` and `/stat`**: Restrict `/control` and `/stat` to internal/admin networks (`allow 127.0.0.1; deny all;`) or strong authentication — never expose `rtmp_control all;` publicly.
+* **Restrict CORS Origins**: `webrtc_cors on;` emits `Access-Control-Allow-Origin: *` for convenience. For restricted deployments, set `webrtc_cors off;` and emit an explicit `Access-Control-Allow-Origin` header matching your trusted origin(s).
+* **Firewall UDP Ports**: Only open `webrtc_udp_port` (through `webrtc_udp_port + worker_processes - 1`) for UDP traffic, and set `webrtc_candidate_ip` explicitly to your server's public IP when behind 1:1 NAT.
