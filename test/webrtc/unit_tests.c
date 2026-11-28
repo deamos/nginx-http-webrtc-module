@@ -594,6 +594,23 @@ main(void)
         ap.is_publisher = 0;
         assert(ngx_webrtc_sdp_build_answer(pool, &offer, &ap, &ans) == NGX_OK);
         assert(ans.len > 0 && strstr((const char *) ans.data, "H265/90000") != NULL);
+        assert(strstr((const char *) ans.data, "typ srflx") == NULL);
+
+        /* SDP Answer with distinct srflx candidate emits RFC 8839 srflx line */
+        ngx_str_set(&ap.candidate_ip, "192.168.1.50");
+        ngx_str_set(&ap.srflx_ip, "203.0.113.42");
+        ap.srflx_port = 45678;
+        assert(ngx_webrtc_sdp_build_answer(pool, &offer, &ap, &ans) == NGX_OK);
+        assert(strstr((const char *) ans.data,
+               "a=candidate:1 1 udp 2130706431 192.168.1.50 8000 typ host\r\n") != NULL);
+        assert(strstr((const char *) ans.data,
+               "a=candidate:3 1 udp 1694498815 203.0.113.42 45678 typ srflx raddr 192.168.1.50 rport 8000\r\n") != NULL);
+
+        /* Deduplication: identical srflx ip & port must NOT emit duplicate srflx line */
+        ngx_str_set(&ap.srflx_ip, "192.168.1.50");
+        ap.srflx_port = 8000;
+        assert(ngx_webrtc_sdp_build_answer(pool, &offer, &ap, &ans) == NGX_OK);
+        assert(strstr((const char *) ans.data, "typ srflx") == NULL);
 
         /* Sanitization rejections */
         assert(ngx_webrtc_sdp_parse_offer((const u_char *) bad_ufrag_offer,
@@ -602,7 +619,133 @@ main(void)
         assert(ngx_webrtc_sdp_parse_offer((const u_char *) bad_fp_offer,
                                           sizeof(bad_fp_offer) - 1,
                                           &offer, &log) == NGX_ERROR);
-        printf("[PASS] SDP multi-codec parse, codec switch (rtx_pt reset), answer build & sanitization\n");
+        printf("[PASS] SDP multi-codec parse, codec switch (rtx_pt reset), srflx candidate & sanitization\n");
+    }
+
+    /* 8. RFC 5389 STUN Binding Request build & XOR-MAPPED-ADDRESS / MAPPED-ADDRESS parse */
+    {
+        u_char                 txn_id[12] = { 1,2,3,4,5,6,7,8,9,10,11,12 };
+        u_char                 req_buf[64];
+        size_t                 req_len = 0;
+        u_char                 resp_buf[256];
+        size_t                 resp_len = 0;
+        ngx_webrtc_stun_msg_t  parsed_req, parsed_resp;
+        struct sockaddr_in     expect_v4;
+        const struct sockaddr_in *got_v4;
+
+        /* 8a. Build minimal 20-byte Binding Request & parse it back */
+        assert(ngx_webrtc_stun_build_binding_request(txn_id, req_buf, &req_len) == NGX_OK);
+        assert(req_len == NGX_STUN_HEADER_SIZE);
+        assert(ngx_webrtc_stun_parse(req_buf, req_len, &parsed_req) == NGX_OK);
+        assert(parsed_req.msg_type == NGX_STUN_BINDING_REQUEST);
+        assert(parsed_req.msg_len == 0);
+        assert(ngx_memcmp(parsed_req.txn_id, txn_id, 12) == 0);
+
+        /* 8b. Build Binding Response with IPv4 XOR-MAPPED-ADDRESS and parse it back */
+        ngx_memzero(&expect_v4, sizeof(expect_v4));
+        expect_v4.sin_family = AF_INET;
+        expect_v4.sin_port = htons(45678);
+        assert(inet_pton(AF_INET, "203.0.113.42", &expect_v4.sin_addr) == 1);
+
+        assert(ngx_webrtc_stun_build_binding_response(&parsed_req,
+            (const struct sockaddr *) &expect_v4, NULL, 0,
+            resp_buf, &resp_len) == NGX_OK);
+        assert(ngx_webrtc_stun_parse(resp_buf, resp_len, &parsed_resp) == NGX_OK);
+        assert(parsed_resp.msg_type == NGX_STUN_BINDING_RESPONSE);
+        assert(parsed_resp.has_mapped_addr && parsed_resp.has_xor_mapped_addr);
+        assert(parsed_resp.mapped_addr.ss_family == AF_INET);
+        got_v4 = (const struct sockaddr_in *) &parsed_resp.mapped_addr;
+        assert(got_v4->sin_addr.s_addr == expect_v4.sin_addr.s_addr);
+        assert(ntohs(got_v4->sin_port) == 45678);
+
+#if (NGX_HAVE_INET6)
+        /* 8c. IPv6 XOR-MAPPED-ADDRESS round-trip */
+        {
+            struct sockaddr_in6        expect_v6;
+            const struct sockaddr_in6 *got_v6;
+
+            ngx_memzero(&expect_v6, sizeof(expect_v6));
+            expect_v6.sin6_family = AF_INET6;
+            expect_v6.sin6_port = htons(54321);
+            assert(inet_pton(AF_INET6, "2001:db8::1234", &expect_v6.sin6_addr) == 1);
+
+            assert(ngx_webrtc_stun_build_binding_response(&parsed_req,
+                (const struct sockaddr *) &expect_v6, NULL, 0,
+                resp_buf, &resp_len) == NGX_OK);
+            assert(ngx_webrtc_stun_parse(resp_buf, resp_len, &parsed_resp) == NGX_OK);
+            assert(parsed_resp.has_mapped_addr && parsed_resp.has_xor_mapped_addr);
+            assert(parsed_resp.mapped_addr.ss_family == AF_INET6);
+            got_v6 = (const struct sockaddr_in6 *) &parsed_resp.mapped_addr;
+            assert(ngx_memcmp(&got_v6->sin6_addr, &expect_v6.sin6_addr, 16) == 0);
+            assert(ntohs(got_v6->sin6_port) == 54321);
+        }
+#endif
+
+        /* 8d. Legacy MAPPED-ADDRESS fallback & XOR-MAPPED-ADDRESS precedence */
+        {
+            /* Header (20B) + MAPPED-ADDRESS (12B: 198.51.100.10:3478) */
+            u_char  legacy_resp[32] = {
+                0x01, 0x01, 0x00, 0x0c,
+                0x21, 0x12, 0xa4, 0x42,
+                1,2,3,4,5,6,7,8,9,10,11,12,
+                0x00, 0x01, 0x00, 0x08,
+                0x00, 0x01, 0x0d, 0x96, /* port 3478 */
+                198, 51, 100, 10
+            };
+            /* Both XOR-MAPPED-ADDRESS (203.0.113.42:45678) and MAPPED-ADDRESS (198.51.100.10:3478) */
+            u_char  both_resp[44];
+            uint16_t xport = 45678 ^ 0x2112;
+            uint32_t xip = ((203U << 24) | (0U << 16) | (113U << 8) | 42U) ^ 0x2112A442U;
+
+            assert(ngx_webrtc_stun_parse(legacy_resp, sizeof(legacy_resp), &parsed_resp) == NGX_OK);
+            assert(parsed_resp.has_mapped_addr && !parsed_resp.has_xor_mapped_addr);
+            got_v4 = (const struct sockaddr_in *) &parsed_resp.mapped_addr;
+            assert(ntohs(got_v4->sin_port) == 3478);
+            assert(ntohl(got_v4->sin_addr.s_addr) == ((198U << 24) | (51U << 16) | (100U << 8) | 10U));
+
+            ngx_memcpy(both_resp, legacy_resp, 20);
+            both_resp[2] = 0x00; both_resp[3] = 0x18; /* 24 bytes of attributes */
+            /* XOR-MAPPED-ADDRESS first */
+            both_resp[20] = 0x00; both_resp[21] = 0x20;
+            both_resp[22] = 0x00; both_resp[23] = 0x08;
+            both_resp[24] = 0x00; both_resp[25] = 0x01;
+            both_resp[26] = (u_char) (xport >> 8); both_resp[27] = (u_char) (xport & 0xff);
+            both_resp[28] = (u_char) (xip >> 24);  both_resp[29] = (u_char) ((xip >> 16) & 0xff);
+            both_resp[30] = (u_char) ((xip >> 8) & 0xff); both_resp[31] = (u_char) (xip & 0xff);
+            /* MAPPED-ADDRESS second -> must NOT overwrite XOR-MAPPED-ADDRESS */
+            ngx_memcpy(both_resp + 32, legacy_resp + 20, 12);
+
+            assert(ngx_webrtc_stun_parse(both_resp, sizeof(both_resp), &parsed_resp) == NGX_OK);
+            assert(parsed_resp.has_mapped_addr && parsed_resp.has_xor_mapped_addr);
+            got_v4 = (const struct sockaddr_in *) &parsed_resp.mapped_addr;
+            assert(ntohs(got_v4->sin_port) == 45678);
+            assert(got_v4->sin_addr.s_addr == expect_v4.sin_addr.s_addr);
+        }
+
+        /* 8e. Malformed STUN attributes rejected safely */
+        {
+            /* Truncated XOR-MAPPED-ADDRESS (attr_len=4 instead of 8) */
+            u_char  bad_trunc[28] = {
+                0x01, 0x01, 0x00, 0x08,
+                0x21, 0x12, 0xa4, 0x42,
+                1,2,3,4,5,6,7,8,9,10,11,12,
+                0x00, 0x20, 0x00, 0x04,
+                0x00, 0x01, 0x12, 0x34
+            };
+            /* Invalid address family 0x99 */
+            u_char  bad_fam[32] = {
+                0x01, 0x01, 0x00, 0x0c,
+                0x21, 0x12, 0xa4, 0x42,
+                1,2,3,4,5,6,7,8,9,10,11,12,
+                0x00, 0x20, 0x00, 0x08,
+                0x00, 0x99, 0x12, 0x34,
+                0x01, 0x02, 0x03, 0x04
+            };
+            assert(ngx_webrtc_stun_parse(bad_trunc, sizeof(bad_trunc), &parsed_resp) == NGX_ERROR);
+            assert(ngx_webrtc_stun_parse(bad_fam, sizeof(bad_fam), &parsed_resp) == NGX_ERROR);
+        }
+
+        printf("[PASS] RFC 5389 STUN Binding Request/Response, XOR/legacy mapped addr & malformed rejections\n");
     }
 
     ngx_webrtc_srtp_global_shutdown();

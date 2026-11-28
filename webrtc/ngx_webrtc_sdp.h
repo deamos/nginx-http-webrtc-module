@@ -99,6 +99,8 @@ typedef struct {
     ngx_str_t                 local_fingerprint;
     ngx_str_t                 candidate_ip;
     in_port_t                 candidate_port;
+    ngx_str_t                 srflx_ip;
+    in_port_t                 srflx_port;
     ngx_flag_t                is_publisher; /* 1 = WHIP (server recvonly), 0 = WHEP (server sendonly) */
     uint32_t                  video_ssrc;
     uint32_t                  audio_ssrc;

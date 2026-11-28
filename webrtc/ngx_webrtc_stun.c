@@ -68,6 +68,78 @@ ngx_stun_crc32(const u_char *data, size_t len)
 }
 
 
+static ngx_int_t
+ngx_stun_parse_mapped_addr(const u_char *val, size_t len,
+    const u_char txn_id[12], ngx_flag_t is_xor,
+    struct sockaddr_storage *out, socklen_t *out_len)
+{
+    uint8_t   family;
+    uint16_t  port;
+
+    if (len < 4) {
+        return NGX_ERROR;
+    }
+
+    family = val[1];
+    port = ngx_stun_be16(val + 2);
+    if (is_xor) {
+        port ^= (uint16_t) (NGX_STUN_MAGIC_COOKIE >> 16);
+    }
+
+    if (family == 0x01) {
+        struct sockaddr_in  *sin;
+        uint32_t             addr;
+
+        if (len != 8) {
+            return NGX_ERROR;
+        }
+
+        addr = ngx_stun_be32(val + 4);
+        if (is_xor) {
+            addr ^= NGX_STUN_MAGIC_COOKIE;
+        }
+
+        ngx_memzero(out, sizeof(*out));
+        sin = (struct sockaddr_in *) out;
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons(port);
+        sin->sin_addr.s_addr = htonl(addr);
+        *out_len = sizeof(struct sockaddr_in);
+        return NGX_OK;
+#if (NGX_HAVE_INET6)
+    } else if (family == 0x02) {
+        struct sockaddr_in6  *sin6;
+        u_char                mask[16];
+        int                   i;
+
+        if (len != 20) {
+            return NGX_ERROR;
+        }
+
+        ngx_memzero(out, sizeof(*out));
+        sin6 = (struct sockaddr_in6 *) out;
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons(port);
+
+        if (is_xor) {
+            ngx_stun_put_be32(mask, NGX_STUN_MAGIC_COOKIE);
+            ngx_memcpy(mask + 4, txn_id, 12);
+            for (i = 0; i < 16; i++) {
+                sin6->sin6_addr.s6_addr[i] = val[4 + i] ^ mask[i];
+            }
+        } else {
+            ngx_memcpy(sin6->sin6_addr.s6_addr, val + 4, 16);
+        }
+
+        *out_len = sizeof(struct sockaddr_in6);
+        return NGX_OK;
+#endif
+    }
+
+    return NGX_ERROR;
+}
+
+
 ngx_int_t
 ngx_webrtc_stun_parse(const u_char *buf, size_t len,
     ngx_webrtc_stun_msg_t *msg)
@@ -159,6 +231,28 @@ ngx_webrtc_stun_parse(const u_char *buf, size_t len,
             msg->use_candidate = 1;
             break;
 
+        case NGX_STUN_ATTR_XOR_MAPPED_ADDR:
+            if (ngx_stun_parse_mapped_addr(buf + pos, attr_len, msg->txn_id, 1,
+                    &msg->mapped_addr, &msg->mapped_addrlen) != NGX_OK)
+            {
+                return NGX_ERROR;
+            }
+            msg->has_mapped_addr = 1;
+            msg->has_xor_mapped_addr = 1;
+            break;
+
+        case NGX_STUN_ATTR_MAPPED_ADDR:
+            if (!msg->has_xor_mapped_addr) {
+                if (ngx_stun_parse_mapped_addr(buf + pos, attr_len,
+                        msg->txn_id, 0,
+                        &msg->mapped_addr, &msg->mapped_addrlen) != NGX_OK)
+                {
+                    return NGX_ERROR;
+                }
+                msg->has_mapped_addr = 1;
+            }
+            break;
+
         default:
             break;
         }
@@ -207,6 +301,24 @@ ngx_webrtc_stun_verify_integrity(const u_char *buf, size_t len,
         return NGX_ERROR;
     }
 
+    return NGX_OK;
+}
+
+
+ngx_int_t
+ngx_webrtc_stun_build_binding_request(const u_char txn_id[12],
+    u_char *out_buf, size_t *out_len)
+{
+    if (txn_id == NULL || out_buf == NULL || out_len == NULL) {
+        return NGX_ERROR;
+    }
+
+    ngx_stun_put_be16(out_buf, NGX_STUN_BINDING_REQUEST);
+    ngx_stun_put_be16(out_buf + 2, 0);
+    ngx_stun_put_be32(out_buf + 4, NGX_STUN_MAGIC_COOKIE);
+    ngx_memcpy(out_buf + 8, txn_id, 12);
+
+    *out_len = NGX_STUN_HEADER_SIZE;
     return NGX_OK;
 }
 

@@ -1036,6 +1036,26 @@ ngx_webrtc_sdp_build_answer(ngx_pool_t *pool,
                 (ngx_uint_t) params->candidate_port);
         }
 
+        if (params->srflx_ip.len > 0 && params->srflx_port > 0 &&
+            !(params->srflx_port == params->candidate_port &&
+              params->srflx_ip.len == params->candidate_ip.len &&
+              ngx_strncmp(params->srflx_ip.data, params->candidate_ip.data,
+                          params->srflx_ip.len) == 0))
+        {
+            if (params->candidate_ip.len > 0) {
+                p = ngx_slprintf(p, end,
+                    "a=candidate:3 1 udp 1694498815 %V %ui typ srflx "
+                    "raddr %V rport %ui\r\n",
+                    &params->srflx_ip, (ngx_uint_t) params->srflx_port,
+                    &params->candidate_ip, (ngx_uint_t) params->candidate_port);
+            } else {
+                p = ngx_slprintf(p, end,
+                    "a=candidate:3 1 udp 1694498815 %V %ui typ srflx "
+                    "raddr 0.0.0.0 rport 0\r\n",
+                    &params->srflx_ip, (ngx_uint_t) params->srflx_port);
+            }
+        }
+
         p = ngx_slprintf(p, end, "a=end-of-candidates\r\n");
     }
 
