@@ -23,10 +23,17 @@ static char *ngx_rtmp_webrtc_init_main_conf(ngx_conf_t *cf, void *conf);
 static void *ngx_rtmp_webrtc_create_app_conf(ngx_conf_t *cf);
 static char *ngx_rtmp_webrtc_merge_app_conf(ngx_conf_t *cf,
     void *parent, void *child);
+static char *ngx_rtmp_webrtc_set_candidate_ip(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
+static char *ngx_rtmp_webrtc_set_stun_server(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
 static ngx_int_t ngx_rtmp_webrtc_postconfiguration(ngx_conf_t *cf);
 
 static void ngx_rtmp_webrtc_udp_recv(ngx_event_t *rev);
 static void ngx_rtmp_webrtc_sweep_handler(ngx_event_t *ev);
+static void ngx_rtmp_webrtc_stun_timer_handler(ngx_event_t *ev);
+static void ngx_rtmp_webrtc_stun_send_probe(ngx_log_t *log,
+    ngx_flag_t regen_txn);
 static void ngx_rtmp_webrtc_dtls_timer_handler(ngx_event_t *ev);
 static void ngx_rtmp_webrtc_pli_timer_handler(ngx_event_t *ev);
 static ngx_int_t ngx_rtmp_webrtc_disconnect(ngx_rtmp_session_t *s,
@@ -65,6 +72,8 @@ static ngx_rtmp_play_pt            next_play;
 #define NGX_WEBRTC_UDP_BATCH        32
 #define NGX_WEBRTC_UDP_RECV_BUDGET  256
 #define NGX_WEBRTC_PLI_COALESCE_MS  500
+#define NGX_WEBRTC_STUN_INIT_RTO_MS 500
+#define NGX_WEBRTC_STUN_MAX_RETRIES 4
 
 /* Batched UDP send buffer (stored in worker struct to avoid 49KB stack frames on musl/Alpine) */
 typedef struct {
@@ -86,6 +95,19 @@ typedef struct {
     in_port_t                udp_port;
     ngx_str_t                candidate_ip;
     u_char                   candidate_ip_buf[64];
+    struct sockaddr_in       stun_addrs[NGX_WEBRTC_STUN_MAX_ADDRS];
+    ngx_uint_t               stun_naddrs;
+    ngx_uint_t               stun_addr_idx;
+    ngx_str_t                stun_server;
+    ngx_msec_t               stun_refresh;
+    ngx_event_t              stun_evt;
+    ngx_flag_t               stun_pending;
+    ngx_uint_t               stun_retries;
+    u_char                   stun_txn_id[12];
+    ngx_flag_t               stun_mapped_valid;
+    ngx_str_t                stun_mapped_ip;
+    u_char                   stun_mapped_ip_buf[64];
+    in_port_t                stun_mapped_port;
     ngx_webrtc_dtls_ctx_t    dtls_ctx;
     ngx_webrtc_session_t    *sessions;
     ngx_webrtc_session_t    *id_buckets[NGX_WEBRTC_HASH_BUCKETS];
@@ -130,9 +152,23 @@ static ngx_command_t  ngx_rtmp_webrtc_commands[] = {
 
     { ngx_string("webrtc_candidate_ip"),
       NGX_RTMP_MAIN_CONF|NGX_CONF_TAKE1,
-      ngx_conf_set_str_slot,
+      ngx_rtmp_webrtc_set_candidate_ip,
       NGX_RTMP_MAIN_CONF_OFFSET,
-      offsetof(ngx_rtmp_webrtc_main_conf_t, candidate_ip),
+      0,
+      NULL },
+
+    { ngx_string("webrtc_stun_server"),
+      NGX_RTMP_MAIN_CONF|NGX_CONF_TAKE1,
+      ngx_rtmp_webrtc_set_stun_server,
+      NGX_RTMP_MAIN_CONF_OFFSET,
+      0,
+      NULL },
+
+    { ngx_string("webrtc_stun_refresh"),
+      NGX_RTMP_MAIN_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_msec_slot,
+      NGX_RTMP_MAIN_CONF_OFFSET,
+      offsetof(ngx_rtmp_webrtc_main_conf_t, stun_refresh),
       NULL },
 
     { ngx_string("webrtc_dtls_cert"),
@@ -284,6 +320,7 @@ ngx_rtmp_webrtc_create_main_conf(ngx_conf_t *cf)
     }
 
     wmcf->udp_port = NGX_CONF_UNSET_UINT;
+    wmcf->stun_refresh = NGX_CONF_UNSET_MSEC;
     wmcf->timeout = NGX_CONF_UNSET_MSEC;
     wmcf->nack = NGX_CONF_UNSET;
     wmcf->nack_buffer_size = NGX_CONF_UNSET_UINT;
@@ -299,11 +336,209 @@ ngx_rtmp_webrtc_init_main_conf(ngx_conf_t *cf, void *conf)
     ngx_rtmp_webrtc_main_conf_t  *wmcf = conf;
 
     ngx_conf_init_uint_value(wmcf->udp_port, 8000);
+    ngx_conf_init_msec_value(wmcf->stun_refresh, 60000);
+    if (wmcf->stun_refresh > 0 && wmcf->stun_refresh < 1000) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+            "webrtc_stun_refresh must be 0 or at least 1s");
+        return NGX_CONF_ERROR;
+    }
     ngx_conf_init_msec_value(wmcf->timeout, 15000);
     ngx_conf_init_value(wmcf->nack, 1);
     ngx_conf_init_uint_value(wmcf->nack_buffer_size, 512);
     ngx_conf_init_uint_value(wmcf->max_sessions, 256);
 
+    return NGX_CONF_OK;
+}
+
+
+static char *
+ngx_rtmp_webrtc_set_candidate_ip(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf)
+{
+    ngx_rtmp_webrtc_main_conf_t  *wmcf = conf;
+    ngx_str_t                    *value, *val;
+    struct in_addr                in4;
+    ngx_url_t                     u;
+    ngx_uint_t                    i;
+    char                          host_buf[256];
+    char                          ip_buf[64];
+
+    if (wmcf->candidate_ip.data != NULL) {
+        return "is duplicate";
+    }
+
+    value = cf->args->elts;
+    val = &value[1];
+
+    if (val->len == 0) {
+        return "invalid empty value";
+    }
+
+    if (val->len == 4 &&
+        ngx_strncasecmp(val->data, (u_char *) "auto", 4) == 0)
+    {
+        wmcf->candidate_ip = *val;
+        wmcf->candidate_ip_explicit = 0;
+        return NGX_CONF_OK;
+    }
+
+    if (val->len >= sizeof(host_buf)) {
+        return "hostname is too long";
+    }
+
+    ngx_memcpy(host_buf, val->data, val->len);
+    host_buf[val->len] = '\0';
+
+    if (inet_pton(AF_INET, host_buf, &in4) == 1) {
+        wmcf->candidate_ip = *val;
+        wmcf->candidate_ip_explicit = 1;
+        return NGX_CONF_OK;
+    }
+
+    if (ngx_strlchr(val->data, val->data + val->len, ':') != NULL ||
+        ngx_strlchr(val->data, val->data + val->len, '/') != NULL)
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+            "webrtc_candidate_ip \"%V\": must be \"auto\", an IPv4 address, "
+            "or a hostname without scheme or port", val);
+        return NGX_CONF_ERROR;
+    }
+
+    ngx_memzero(&u, sizeof(u));
+    u.url = *val;
+    u.no_port = 1;
+    u.no_resolve = 0;
+
+    if (ngx_parse_url(cf->pool, &u) != NGX_OK) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+            "webrtc_candidate_ip \"%V\": %s",
+            val, u.err ? u.err : "failed to resolve host");
+        return NGX_CONF_ERROR;
+    }
+
+    for (i = 0; i < u.naddrs; i++) {
+        if (u.addrs[i].sockaddr->sa_family == AF_INET) {
+            struct sockaddr_in  *sin =
+                (struct sockaddr_in *) u.addrs[i].sockaddr;
+            size_t               iplen;
+            u_char              *p;
+
+            if (inet_ntop(AF_INET, &sin->sin_addr, ip_buf, sizeof(ip_buf))
+                == NULL)
+            {
+                return NGX_CONF_ERROR;
+            }
+
+            iplen = ngx_strlen(ip_buf);
+            p = ngx_pnalloc(cf->pool, iplen + 1);
+            if (p == NULL) {
+                return NGX_CONF_ERROR;
+            }
+            ngx_memcpy(p, ip_buf, iplen + 1);
+
+            wmcf->candidate_ip.data = p;
+            wmcf->candidate_ip.len = iplen;
+            wmcf->candidate_ip_explicit = 1;
+
+            ngx_conf_log_error(NGX_LOG_NOTICE, cf, 0,
+                "webrtc_candidate_ip: resolved \"%V\" to %V",
+                val, &wmcf->candidate_ip);
+            return NGX_CONF_OK;
+        }
+    }
+
+    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+        "webrtc_candidate_ip \"%V\": no IPv4 address resolved", val);
+    return NGX_CONF_ERROR;
+}
+
+
+static char *
+ngx_rtmp_webrtc_set_stun_server(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf)
+{
+    ngx_rtmp_webrtc_main_conf_t  *wmcf = conf;
+    ngx_str_t                    *value, *val, target;
+    ngx_url_t                     u;
+    ngx_uint_t                    i;
+
+    if (wmcf->stun_server.data != NULL) {
+        return "is duplicate";
+    }
+
+    value = cf->args->elts;
+    val = &value[1];
+
+    if (val->len == 0) {
+        return "invalid empty value";
+    }
+
+    if (val->len == 3 &&
+        ngx_strncasecmp(val->data, (u_char *) "off", 3) == 0)
+    {
+        wmcf->stun_server = *val;
+        wmcf->stun_naddrs = 0;
+        return NGX_CONF_OK;
+    }
+
+    target = *val;
+    if (target.len >= 5 &&
+        ngx_strncasecmp(target.data, (u_char *) "stun:", 5) == 0)
+    {
+        target.data += 5;
+        target.len -= 5;
+    } else if ((target.len >= 6 &&
+                ngx_strncasecmp(target.data, (u_char *) "stuns:", 6) == 0) ||
+               (target.len >= 5 &&
+                ngx_strncasecmp(target.data, (u_char *) "turn:", 5) == 0) ||
+               (target.len >= 6 &&
+                ngx_strncasecmp(target.data, (u_char *) "turns:", 6) == 0))
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+            "webrtc_stun_server \"%V\": only UDP stun: servers are supported",
+            val);
+        return NGX_CONF_ERROR;
+    }
+
+    if (target.len == 0) {
+        return "missing STUN server host";
+    }
+
+    if (ngx_strlchr(target.data, target.data + target.len, '/') != NULL) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+            "webrtc_stun_server \"%V\": must not contain a URI path", val);
+        return NGX_CONF_ERROR;
+    }
+
+    ngx_memzero(&u, sizeof(u));
+    u.url = target;
+    u.default_port = 3478;
+    u.no_resolve = 0;
+
+    if (ngx_parse_url(cf->pool, &u) != NGX_OK) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+            "webrtc_stun_server \"%V\": %s",
+            val, u.err ? u.err : "failed to parse or resolve host");
+        return NGX_CONF_ERROR;
+    }
+
+    wmcf->stun_naddrs = 0;
+    for (i = 0; i < u.naddrs && wmcf->stun_naddrs < NGX_WEBRTC_STUN_MAX_ADDRS;
+         i++)
+    {
+        if (u.addrs[i].sockaddr->sa_family == AF_INET) {
+            wmcf->stun_addrs[wmcf->stun_naddrs++] =
+                *(struct sockaddr_in *) u.addrs[i].sockaddr;
+        }
+    }
+
+    if (wmcf->stun_naddrs == 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+            "webrtc_stun_server \"%V\": no IPv4 address resolved", val);
+        return NGX_CONF_ERROR;
+    }
+
+    wmcf->stun_server = *val;
     return NGX_CONF_OK;
 }
 
@@ -526,16 +761,32 @@ ngx_rtmp_webrtc_worker_init(ngx_cycle_t *cycle)
     ngx_webrtc_worker.nack_buffer_size = wmcf->nack_buffer_size;
     ngx_webrtc_worker.max_sessions = wmcf->max_sessions;
 
-    if (wmcf->candidate_ip.len > 0 &&
-        !(wmcf->candidate_ip.len == 4 &&
-          ngx_strncasecmp(wmcf->candidate_ip.data, (u_char *) "auto", 4) == 0))
-    {
+    if (wmcf->candidate_ip_explicit) {
         ngx_webrtc_worker.candidate_ip = wmcf->candidate_ip;
+        if (wmcf->stun_naddrs > 0) {
+            ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                "webrtc: explicit webrtc_candidate_ip %V overrides "
+                "webrtc_stun_server \"%V\"",
+                &wmcf->candidate_ip, &wmcf->stun_server);
+        }
     } else {
         ngx_rtmp_webrtc_detect_ip(ngx_webrtc_worker.candidate_ip_buf,
             sizeof(ngx_webrtc_worker.candidate_ip_buf),
             &ngx_webrtc_worker.candidate_ip.len);
         ngx_webrtc_worker.candidate_ip.data = ngx_webrtc_worker.candidate_ip_buf;
+
+        if (wmcf->stun_naddrs > 0) {
+            ngx_memcpy(ngx_webrtc_worker.stun_addrs, wmcf->stun_addrs,
+                       wmcf->stun_naddrs * sizeof(struct sockaddr_in));
+            ngx_webrtc_worker.stun_naddrs = wmcf->stun_naddrs;
+            ngx_webrtc_worker.stun_addr_idx = 0;
+            ngx_webrtc_worker.stun_server = wmcf->stun_server;
+            ngx_webrtc_worker.stun_refresh = wmcf->stun_refresh;
+            ngx_webrtc_worker.stun_evt.log = cycle->log;
+            ngx_webrtc_worker.stun_evt.handler =
+                ngx_rtmp_webrtc_stun_timer_handler;
+            ngx_webrtc_worker.stun_evt.cancelable = 1;
+        }
     }
 
     ngx_webrtc_worker.sweep_evt.log = cycle->log;
@@ -544,6 +795,10 @@ ngx_rtmp_webrtc_worker_init(ngx_cycle_t *cycle)
     ngx_add_timer(&ngx_webrtc_worker.sweep_evt, 2000);
 
     ngx_webrtc_worker.initialized = 1;
+
+    if (ngx_webrtc_worker.stun_naddrs > 0) {
+        ngx_rtmp_webrtc_stun_send_probe(cycle->log, 1);
+    }
 
     ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
         "webrtc: worker %ui listening on UDP :%ui (candidate=%V)",
@@ -558,6 +813,10 @@ ngx_rtmp_webrtc_worker_exit(ngx_cycle_t *cycle)
 {
     if (!ngx_webrtc_worker.initialized) {
         return;
+    }
+
+    if (ngx_webrtc_worker.stun_evt.timer_set) {
+        ngx_del_timer(&ngx_webrtc_worker.stun_evt);
     }
 
     if (ngx_webrtc_worker.sweep_evt.timer_set) {
@@ -2131,6 +2390,216 @@ ngx_rtmp_webrtc_request_keyframe(ngx_webrtc_session_t *sub_ws)
 }
 
 
+/* ===== Worker STUN Self-Discovery (RFC 5389) ===== */
+
+static void
+ngx_rtmp_webrtc_stun_send_probe(ngx_log_t *log, ngx_flag_t regen_txn)
+{
+    u_char                    req[NGX_STUN_HEADER_SIZE];
+    size_t                    req_len = 0;
+    const struct sockaddr_in *dst;
+    ngx_msec_t                rto;
+    ssize_t                   n;
+
+    if (!ngx_webrtc_worker.initialized ||
+        ngx_webrtc_worker.udp_fd == NGX_INVALID_FILE ||
+        ngx_webrtc_worker.stun_naddrs == 0)
+    {
+        return;
+    }
+
+    if (regen_txn || !ngx_webrtc_worker.stun_pending) {
+        if (RAND_bytes(ngx_webrtc_worker.stun_txn_id, 12) != 1) {
+            ngx_log_error(NGX_LOG_ERR, log, 0,
+                "webrtc stun: RAND_bytes() failed for transaction ID");
+            return;
+        }
+    }
+
+    if (ngx_webrtc_stun_build_binding_request(ngx_webrtc_worker.stun_txn_id,
+                                              req, &req_len) != NGX_OK)
+    {
+        return;
+    }
+
+    dst = &ngx_webrtc_worker.stun_addrs[ngx_webrtc_worker.stun_addr_idx];
+    n = sendto(ngx_webrtc_worker.udp_fd, req, req_len, 0,
+               (const struct sockaddr *) dst, sizeof(*dst));
+    if (n < 0 && ngx_socket_errno != NGX_EAGAIN) {
+        ngx_log_error(NGX_LOG_WARN, log, ngx_socket_errno,
+            "webrtc stun: sendto(\"%V\") failed",
+            &ngx_webrtc_worker.stun_server);
+    }
+
+    ngx_webrtc_worker.stun_pending = 1;
+    rto = (ngx_msec_t) (NGX_WEBRTC_STUN_INIT_RTO_MS
+                        << ngx_webrtc_worker.stun_retries);
+    ngx_add_timer(&ngx_webrtc_worker.stun_evt, rto);
+}
+
+
+static void
+ngx_rtmp_webrtc_stun_timer_handler(ngx_event_t *ev)
+{
+    if (!ngx_webrtc_worker.initialized || ngx_webrtc_worker.stun_naddrs == 0) {
+        return;
+    }
+
+    if (!ngx_webrtc_worker.stun_pending) {
+        ngx_webrtc_worker.stun_retries = 0;
+        ngx_rtmp_webrtc_stun_send_probe(ev->log, 1);
+        return;
+    }
+
+    if (ngx_webrtc_worker.stun_retries < NGX_WEBRTC_STUN_MAX_RETRIES) {
+        ngx_flag_t  rotated = 0;
+
+        ngx_webrtc_worker.stun_retries++;
+        if (ngx_webrtc_worker.stun_naddrs > 1) {
+            ngx_webrtc_worker.stun_addr_idx =
+                (ngx_webrtc_worker.stun_addr_idx + 1)
+                % ngx_webrtc_worker.stun_naddrs;
+            rotated = 1;
+        }
+        ngx_rtmp_webrtc_stun_send_probe(ev->log, rotated);
+        return;
+    }
+
+    ngx_log_error(NGX_LOG_WARN, ev->log, 0,
+        "webrtc stun: binding request to \"%V\" timed out after %ui attempts",
+        &ngx_webrtc_worker.stun_server,
+        ngx_webrtc_worker.stun_retries + 1);
+
+    ngx_webrtc_worker.stun_pending = 0;
+    ngx_webrtc_worker.stun_retries = 0;
+
+    if (ngx_webrtc_worker.stun_refresh > 0) {
+        ngx_msec_t  next_ms = ngx_webrtc_worker.stun_mapped_valid
+            ? ngx_webrtc_worker.stun_refresh
+            : ngx_min(ngx_webrtc_worker.stun_refresh, (ngx_msec_t) 30000);
+        ngx_add_timer(&ngx_webrtc_worker.stun_evt, next_ms);
+    }
+}
+
+
+static void
+ngx_rtmp_webrtc_handle_stun_response(const ngx_webrtc_stun_msg_t *stun,
+    const struct sockaddr *peer)
+{
+    const struct sockaddr_in  *sin;
+    in_port_t                  port;
+    u_char                     ip_buf[64];
+    size_t                     ip_len;
+    ngx_log_t                 *log;
+
+    if (!ngx_webrtc_worker.stun_pending ||
+        ngx_webrtc_worker.stun_naddrs == 0 ||
+        ngx_webrtc_worker.udp_conn == NULL)
+    {
+        return;
+    }
+
+    log = ngx_webrtc_worker.udp_conn->log;
+
+    if (!ngx_webrtc_sockaddr_eq(peer,
+            (const struct sockaddr *)
+            &ngx_webrtc_worker.stun_addrs[ngx_webrtc_worker.stun_addr_idx]))
+    {
+        return;
+    }
+
+    if (CRYPTO_memcmp(stun->txn_id, ngx_webrtc_worker.stun_txn_id, 12) != 0) {
+        return;
+    }
+
+    /* Consume pending transaction immediately to prevent replay / log flooding */
+    ngx_webrtc_worker.stun_pending = 0;
+    ngx_webrtc_worker.stun_retries = 0;
+    if (ngx_webrtc_worker.stun_evt.timer_set) {
+        ngx_del_timer(&ngx_webrtc_worker.stun_evt);
+    }
+
+    if (stun->msg_type == NGX_STUN_BINDING_ERROR) {
+        ngx_log_error(NGX_LOG_WARN, log, 0,
+            "webrtc stun: received Binding Error response from \"%V\"",
+            &ngx_webrtc_worker.stun_server);
+        goto reschedule;
+    }
+
+    if (!stun->has_mapped_addr || stun->mapped_addr.ss_family != AF_INET) {
+        ngx_log_error(NGX_LOG_WARN, log, 0,
+            "webrtc stun: Binding Response from \"%V\" missing IPv4 mapped address",
+            &ngx_webrtc_worker.stun_server);
+        goto reschedule;
+    }
+
+    sin = (const struct sockaddr_in *) &stun->mapped_addr;
+    port = ntohs(sin->sin_port);
+    {
+        uint32_t  ip_host = ntohl(sin->sin_addr.s_addr);
+        /* Reject 0.0.0.0, 127.0.0.0/8 loopback, 224.0.0.0/4 multicast, 240.0.0.0/4 reserved/broadcast */
+        if (port == 0 || ip_host == 0 || (ip_host >> 24) == 127 ||
+            (ip_host & 0xe0000000U) == 0xe0000000U)
+        {
+            ngx_log_error(NGX_LOG_WARN, log, 0,
+                "webrtc stun: ignoring invalid or non-unicast mapped address from \"%V\"",
+                &ngx_webrtc_worker.stun_server);
+            goto reschedule;
+        }
+    }
+
+    if (inet_ntop(AF_INET, &sin->sin_addr, (char *) ip_buf, sizeof(ip_buf))
+        == NULL)
+    {
+        goto reschedule;
+    }
+    ip_len = ngx_strlen(ip_buf);
+
+    if (!ngx_webrtc_worker.stun_mapped_valid) {
+        ngx_memcpy(ngx_webrtc_worker.stun_mapped_ip_buf, ip_buf, ip_len + 1);
+        ngx_webrtc_worker.stun_mapped_ip.data =
+            ngx_webrtc_worker.stun_mapped_ip_buf;
+        ngx_webrtc_worker.stun_mapped_ip.len = ip_len;
+        ngx_webrtc_worker.stun_mapped_port = port;
+        ngx_webrtc_worker.stun_mapped_valid = 1;
+
+        ngx_log_error(NGX_LOG_NOTICE, log, 0,
+            "webrtc stun: discovered public endpoint %V:%ui (local UDP :%ui)",
+            &ngx_webrtc_worker.stun_mapped_ip, (ngx_uint_t) port,
+            (ngx_uint_t) ngx_webrtc_worker.udp_port);
+
+    } else if (port != ngx_webrtc_worker.stun_mapped_port ||
+               ip_len != ngx_webrtc_worker.stun_mapped_ip.len ||
+               ngx_strncmp(ip_buf, ngx_webrtc_worker.stun_mapped_ip.data,
+                           ip_len) != 0)
+    {
+        ngx_log_error(NGX_LOG_NOTICE, log, 0,
+            "webrtc stun: public endpoint changed %V:%ui -> %s:%ui",
+            &ngx_webrtc_worker.stun_mapped_ip,
+            (ngx_uint_t) ngx_webrtc_worker.stun_mapped_port,
+            ip_buf, (ngx_uint_t) port);
+
+        ngx_memcpy(ngx_webrtc_worker.stun_mapped_ip_buf, ip_buf, ip_len + 1);
+        ngx_webrtc_worker.stun_mapped_ip.data =
+            ngx_webrtc_worker.stun_mapped_ip_buf;
+        ngx_webrtc_worker.stun_mapped_ip.len = ip_len;
+        ngx_webrtc_worker.stun_mapped_port = port;
+    } else {
+        ngx_log_debug2(NGX_LOG_DEBUG_CORE, log, 0,
+            "webrtc stun: refreshed public endpoint %V:%ui (unchanged)",
+            &ngx_webrtc_worker.stun_mapped_ip, (ngx_uint_t) port);
+    }
+
+reschedule:
+    if (ngx_webrtc_worker.stun_refresh > 0) {
+        ngx_msec_t  next_ms = ngx_webrtc_worker.stun_mapped_valid
+            ? ngx_webrtc_worker.stun_refresh
+            : ngx_min(ngx_webrtc_worker.stun_refresh, (ngx_msec_t) 30000);
+        ngx_add_timer(&ngx_webrtc_worker.stun_evt, next_ms);
+    }
+}
+
+
 /* ===== Per-Worker UDP Packet Receive & RFC 7983 Demux ===== */
 
 static void
@@ -2143,6 +2612,13 @@ ngx_rtmp_webrtc_handle_stun(const u_char *buf, size_t len,
     size_t                 resp_len = 0;
 
     if (ngx_webrtc_stun_parse(buf, len, &stun) != NGX_OK) {
+        return;
+    }
+
+    if (stun.msg_type == NGX_STUN_BINDING_RESPONSE ||
+        stun.msg_type == NGX_STUN_BINDING_ERROR)
+    {
+        ngx_rtmp_webrtc_handle_stun_response(&stun, peer);
         return;
     }
 
@@ -2777,6 +3253,10 @@ ngx_rtmp_webrtc_build_session_answer(ngx_webrtc_session_t *ws,
     ap.local_fingerprint.len  = ngx_webrtc_worker.dtls_ctx.fingerprint_len;
     ap.candidate_ip     = ngx_webrtc_worker.candidate_ip;
     ap.candidate_port   = ngx_webrtc_worker.udp_port;
+    if (ngx_webrtc_worker.stun_mapped_valid) {
+        ap.srflx_ip     = ngx_webrtc_worker.stun_mapped_ip;
+        ap.srflx_port   = ngx_webrtc_worker.stun_mapped_port;
+    }
     ap.is_publisher     = ws->is_publisher;
     ap.video_ssrc       = ws->video_ssrc_local;
     ap.audio_ssrc       = ws->audio_ssrc_local;

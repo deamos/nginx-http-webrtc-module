@@ -100,7 +100,9 @@ load_module modules/ngx_http_webrtc_module.so;
 |---|---|---|---|
 | `webrtc on\|off;` | `rtmp`, `server`, `application` | `off` | Enable WebRTC ingest/egress for an application. |
 | `webrtc_udp_port <port>;` | `rtmp` | `8000` | Base UDP media port. Worker `W` binds `port + W` (ensures zero cross-worker UDP misrouting). |
-| `webrtc_candidate_ip <ip\|auto>;` | `rtmp` | `auto` | Public/LAN IP advertised in SDP ICE-Lite host candidate. |
+| `webrtc_candidate_ip <ip\|hostname\|auto>;` | `rtmp` | `auto` | Public/LAN IPv4 address or DNS hostname (resolved to IPv4 at config load) advertised in SDP ICE-Lite host candidate. Setting an explicit IP or hostname overrides `webrtc_stun_server`. |
+| `webrtc_stun_server <host[:port]\|stun:host[:port]\|off>;` | `rtmp` | `off` | Optional RFC 5389 UDP STUN server (default port `3478`) to auto-discover each worker's NAT-mapped public IP/port and advertise an `srflx` candidate (active when `webrtc_candidate_ip` is `auto`/unset). |
+| `webrtc_stun_refresh <time>;` | `rtmp` | `60s` | Periodic STUN refresh interval to detect ISP IP changes and keep NAT pinholes open (`0` = startup only). |
 | `webrtc_dtls_cert <path>;` | `rtmp` | *(ephemeral)* | Optional PEM certificate for DTLS (auto-generates ECDSA P-256 cert per worker if unset). |
 | `webrtc_dtls_key <path>;` | `rtmp` | *(ephemeral)* | Optional PEM private key for DTLS. |
 | `webrtc_timeout <time>;` | `rtmp` | `15s` | Idle UDP session timeout before auto-closing the stream. |

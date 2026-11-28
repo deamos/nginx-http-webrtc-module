@@ -228,7 +228,9 @@ Callbacks receive `flashver=webrtc-whip 1.0` (WHIP) or `flashver=webrtc-whep 1.0
 | :--- | :--- | :--- | :--- |
 | `webrtc on\|off;` | `rtmp`, `server`, `application` | `off` | Enable WebRTC ingest and egress for an application. |
 | `webrtc_udp_port <port>;` | `rtmp` | `8000` | Base UDP media port. Worker `W` binds `port + W` to prevent cross-worker UDP misrouting. |
-| `webrtc_candidate_ip <ip\|auto>;` | `rtmp` | `auto` | Public/LAN IPv4 address advertised in the SDP ICE-Lite host candidate. |
+| `webrtc_candidate_ip <ip\|hostname\|auto>;` | `rtmp` | `auto` | Public/LAN IPv4 address or DNS hostname (resolved to IPv4 at config load / reload) advertised in the SDP ICE-Lite host candidate. Any explicit IP or hostname overrides and disables `webrtc_stun_server`. |
+| `webrtc_stun_server <host[:port]\|stun:host[:port]\|off>;` | `rtmp` | `off` | Optional RFC 5389 UDP STUN server (default port `3478`) used by each worker to discover its NAT-mapped public IP/port from its WebRTC UDP socket and advertise an `srflx` candidate alongside local host candidates. Ignored if `webrtc_candidate_ip` is explicitly set. |
+| `webrtc_stun_refresh <time>;` | `rtmp` | `60s` | Periodic STUN refresh interval for detecting ISP IP changes and keeping UDP NAT mappings alive (`0` = startup discovery only). |
 | `webrtc_dtls_cert <path>;` | `rtmp` | *(ephemeral)* | Optional PEM certificate for DTLS (auto-generates an ECDSA P-256 cert per worker if omitted). |
 | `webrtc_dtls_key <path>;` | `rtmp` | *(ephemeral)* | Optional PEM private key for DTLS. |
 | `webrtc_timeout <time>;` | `rtmp` | `15s` | Idle UDP session timeout before auto-closing the stream. |
@@ -356,7 +358,9 @@ rtmp {
 
     # Global WebRTC media settings
     webrtc_udp_port         8000;
-    webrtc_candidate_ip     auto;   # Set to your public IP on cloud/NAT hosts
+    webrtc_candidate_ip     auto;   # IP, DNS hostname (overrides STUN), or auto
+    # webrtc_stun_server    stun:stun.l.google.com:19302;  # Auto-discover public NAT IP/port
+    # webrtc_stun_refresh   60s;
     webrtc_timeout          15s;
     webrtc_nack             on;
     webrtc_nack_buffer_size 512;
@@ -449,4 +453,4 @@ python3 test/webrtc/e2e_verify.py
 * **Authenticate Publishers & Viewers**: Configure `on_publish` / `on_play` (or NGINX `auth_request`) and rate-limiting (`limit_req_zone`) on `/whip` and `/whep`. Session `DELETE`/`PATCH` requests automatically enforce `Authorization` header binding (SHA-256 hash match) or client IP match.
 * **Lock Down `/control` and `/stat`**: Restrict `/control` and `/stat` to internal/admin networks (`allow 127.0.0.1; deny all;`) or strong authentication — never expose `rtmp_control all;` publicly.
 * **Restrict CORS Origins**: `webrtc_cors_origin` defaults to `*` for convenience. For restricted production deployments, set `webrtc_cors_origin https://app.example.com;` (or `webrtc_cors off;`).
-* **Firewall UDP Ports**: Only open `webrtc_udp_port` (through `webrtc_udp_port + worker_processes - 1`) for UDP traffic, and set `webrtc_candidate_ip` explicitly to your server's public IP when behind 1:1 NAT.
+* **Firewall UDP Ports & NAT**: Only open `webrtc_udp_port` (through `webrtc_udp_port + worker_processes - 1`) for UDP traffic. When behind 1:1 NAT, Full-Cone NAT, or port-forwarded NAT with a dynamic ISP IP, set `webrtc_candidate_ip auto;` with `webrtc_stun_server stun:stun.l.google.com:19302;` (or set `webrtc_candidate_ip` explicitly to a static public IP or DNS hostname to override STUN). Note that because the server uses `a=ice-lite`, Symmetric or Port-Restricted Cone NATs without port forwarding still require UDP port forwarding or a TURN relay.

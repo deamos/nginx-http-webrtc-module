@@ -580,7 +580,257 @@ def run_suite_for_binary(label, ngx_bin, load_module_line, base_port):
         time.sleep(0.3)
 
 
+def build_stun_binding_response(txn_id, mapped_ip, mapped_port):
+    magic = 0x2112A442
+    xport = mapped_port ^ (magic >> 16)
+    ip_int = struct.unpack("!I", socket.inet_aton(mapped_ip))[0]
+    xip = ip_int ^ magic
+    attr = struct.pack("!HHBBHI", 0x0020, 8, 0, 1, xport, xip)
+    return struct.pack("!HHI12s", 0x0101, len(attr), magic, txn_id) + attr
+
+
+class MockStunServer:
+    def __init__(self, mapped_ip="203.0.113.42", mapped_port=45678):
+        self.mapped_ip = mapped_ip
+        self.mapped_port = mapped_port
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.settimeout(0.1)
+        self.port = self.sock.getsockname()[1]
+        self.requests = []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                data, addr = self.sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if len(data) < 20:
+                continue
+            mtype, mlen, magic, txn_id = struct.unpack("!HHI12s", data[:20])
+            if mtype == 0x0001 and magic == 0x2112A442:
+                self.requests.append((addr, txn_id))
+                resp = build_stun_binding_response(txn_id, self.mapped_ip, self.mapped_port)
+                self.sock.sendto(resp, addr)
+
+    def reset_count(self):
+        self.requests.clear()
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(timeout=1.0)
+        self.sock.close()
+
+
+def write_minimal_webrtc_conf(work_dir, load_module_line, rtmp_port, http_port, udp_port, extra_rtmp_lines):
+    os.makedirs(os.path.join(work_dir, "logs"), exist_ok=True)
+    conf = f"""
+{load_module_line}
+worker_processes 1;
+error_log logs/error.log info;
+pid logs/nginx.pid;
+
+events {{
+    worker_connections 256;
+}}
+
+rtmp {{
+    webrtc_udp_port {udp_port};
+{extra_rtmp_lines}
+
+    server {{
+        listen {rtmp_port};
+        application live {{
+            live on;
+            webrtc on;
+        }}
+    }}
+}}
+
+http {{
+    server {{
+        listen {http_port};
+        server_name localhost;
+        location /whip {{
+            whip_live on;
+            webrtc_port {rtmp_port};
+        }}
+    }}
+}}
+"""
+    conf_path = os.path.join(work_dir, "nginx.conf")
+    with open(conf_path, "w") as f:
+        f.write(conf)
+    return conf_path
+
+
+def run_stun_discovery_tests(label, ngx_bin, load_module_line, base_port):
+    print(f"\n---------- STUN DISCOVERY & OVERRIDE TESTS ({label}) ----------")
+    mock_stun = MockStunServer("203.0.113.42", 45678)
+    try:
+        # A. Startup discovery + spoofing rejection + periodic ISP IP refresh
+        rtmp_port, http_port, udp_port = base_port, base_port + 1, base_port + 2
+        work_dir = tempfile.mkdtemp(prefix=f"ngx_stun_{label.lower()}_")
+        conf_path = write_minimal_webrtc_conf(
+            work_dir, load_module_line, rtmp_port, http_port, udp_port,
+            f"    webrtc_candidate_ip auto;\n"
+            f"    webrtc_stun_server stun:127.0.0.1:{mock_stun.port};\n"
+            f"    webrtc_stun_refresh 1s;\n"
+        )
+        subprocess.run([ngx_bin, "-p", work_dir, "-c", conf_path, "-t"], check=True)
+        subprocess.run([ngx_bin, "-p", work_dir, "-c", conf_path], check=True)
+        try:
+            for _ in range(30):
+                if len(mock_stun.requests) >= 1:
+                    break
+                time.sleep(0.1)
+            assert len(mock_stun.requests) >= 1, "Worker did not send startup STUN Binding Request"
+            first_addr, first_txn = mock_stun.requests[0]
+            assert first_addr[1] == udp_port, f"STUN request came from wrong port {first_addr[1]} != {udp_port}"
+            time.sleep(0.2)
+
+            st, hdrs, sdp_ans = http_req(
+                "POST", f"http://127.0.0.1:{http_port}/whip/live/stun_test",
+                body=SAMPLE_OFFER_SDP,
+                headers={"Content-Type": "application/sdp"},
+            )
+            assert st == 201, f"WHIP POST failed: {st} {sdp_ans}"
+            assert "a=candidate:3 1 udp 1694498815 203.0.113.42 45678 typ srflx raddr " in sdp_ans, sdp_ans
+            assert f" rport {udp_port}\r\n" in sdp_ans, sdp_ans
+            http_req("DELETE", f"http://127.0.0.1:{http_port}{hdrs['Location']}")
+            print(f"  [PASS] {label} startup STUN discovery -> SDP srflx 203.0.113.42:45678")
+
+            # Spoofing test from unauthorized UDP source port
+            spoof_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            spoof_sock.sendto(build_stun_binding_response(os.urandom(12), "192.0.2.99", 9999), ("127.0.0.1", udp_port))
+            spoof_sock.sendto(build_stun_binding_response(first_txn, "192.0.2.99", 9999), ("127.0.0.1", udp_port))
+            spoof_sock.close()
+            time.sleep(0.15)
+
+            st, hdrs, sdp_ans2 = http_req(
+                "POST", f"http://127.0.0.1:{http_port}/whip/live/stun_spoof",
+                body=SAMPLE_OFFER_SDP,
+                headers={"Content-Type": "application/sdp"},
+            )
+            assert st == 201 and "203.0.113.42 45678 typ srflx" in sdp_ans2 and "192.0.2.99" not in sdp_ans2, sdp_ans2
+            http_req("DELETE", f"http://127.0.0.1:{http_port}{hdrs['Location']}")
+            print(f"  [PASS] {label} spoofed STUN Binding Responses rejected")
+
+            # Non-unicast (multicast 224.0.0.1) STUN response must be rejected, preserving valid IP
+            prev_reqs = len(mock_stun.requests)
+            mock_stun.mapped_ip = "224.0.0.1"
+            mock_stun.mapped_port = 55555
+            for _ in range(30):
+                if len(mock_stun.requests) > prev_reqs:
+                    break
+                time.sleep(0.1)
+            assert len(mock_stun.requests) > prev_reqs, "STUN refresh for multicast test did not fire"
+            time.sleep(0.2)
+
+            st, hdrs, sdp_mcast = http_req(
+                "POST", f"http://127.0.0.1:{http_port}/whip/live/stun_mcast",
+                body=SAMPLE_OFFER_SDP,
+                headers={"Content-Type": "application/sdp"},
+            )
+            assert st == 201 and "203.0.113.42 45678 typ srflx" in sdp_mcast and "224.0.0.1" not in sdp_mcast, sdp_mcast
+            http_req("DELETE", f"http://127.0.0.1:{http_port}{hdrs['Location']}")
+            print(f"  [PASS] {label} non-unicast (multicast) STUN mapped address rejected")
+
+            # Periodic ISP IP change refresh (no restart!)
+            prev_reqs = len(mock_stun.requests)
+            mock_stun.mapped_ip = "198.51.100.77"
+            mock_stun.mapped_port = 54321
+            for _ in range(30):
+                if len(mock_stun.requests) > prev_reqs:
+                    break
+                time.sleep(0.1)
+            assert len(mock_stun.requests) > prev_reqs, "Periodic STUN refresh did not fire"
+            time.sleep(0.2)
+
+            st, hdrs, sdp_ans3 = http_req(
+                "POST", f"http://127.0.0.1:{http_port}/whip/live/stun_refresh",
+                body=SAMPLE_OFFER_SDP,
+                headers={"Content-Type": "application/sdp"},
+            )
+            assert st == 201 and "198.51.100.77 54321 typ srflx" in sdp_ans3, sdp_ans3
+            http_req("DELETE", f"http://127.0.0.1:{http_port}{hdrs['Location']}")
+            print(f"  [PASS] {label} periodic STUN refresh updated srflx -> 198.51.100.77:54321")
+        finally:
+            subprocess.run([ngx_bin, "-p", work_dir, "-c", conf_path, "-s", "quit"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.3)
+
+        # B. Explicit webrtc_candidate_ip overrides STUN (both literal IPv4 and DNS hostname)
+        for idx, (cand_val, expect_ip) in enumerate([("203.0.113.99", "203.0.113.99"), ("localhost", "127.0.0.1")]):
+            mock_stun.reset_count()
+            r_p, h_p, u_p = base_port + 10 + idx * 3, base_port + 11 + idx * 3, base_port + 12 + idx * 3
+            wd = tempfile.mkdtemp(prefix=f"ngx_stun_ovr_{label.lower()}_")
+            cp = write_minimal_webrtc_conf(
+                wd, load_module_line, r_p, h_p, u_p,
+                f"    webrtc_candidate_ip {cand_val};\n"
+                f"    webrtc_stun_server stun:127.0.0.1:{mock_stun.port};\n"
+            )
+            subprocess.run([ngx_bin, "-p", wd, "-c", cp, "-t"], check=True)
+            subprocess.run([ngx_bin, "-p", wd, "-c", cp], check=True)
+            try:
+                time.sleep(0.5)
+                assert len(mock_stun.requests) == 0, (
+                    f"STUN should be disabled when webrtc_candidate_ip={cand_val}, got {len(mock_stun.requests)} reqs"
+                )
+                st, hdrs, ans = http_req(
+                    "POST", f"http://127.0.0.1:{h_p}/whip/live/ovr_test",
+                    body=SAMPLE_OFFER_SDP,
+                    headers={"Content-Type": "application/sdp"},
+                )
+                assert st == 201, f"WHIP POST failed: {st} {ans}"
+                assert f"a=candidate:1 1 udp 2130706431 {expect_ip} {u_p} typ host\r\n" in ans, ans
+                assert "typ srflx" not in ans, f"Unexpected srflx when overridden: {ans}"
+                http_req("DELETE", f"http://127.0.0.1:{h_p}{hdrs['Location']}")
+            finally:
+                subprocess.run([ngx_bin, "-p", wd, "-c", cp, "-s", "quit"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(0.3)
+        print(f"  [PASS] {label} explicit webrtc_candidate_ip (IPv4 & DNS 'localhost') overrides STUN")
+
+        # C. Config validation (valid & invalid directives)
+        for valid_lines in [
+            "    webrtc_stun_server off;\n",
+            "    webrtc_stun_server 127.0.0.1:3478;\n",
+            "    webrtc_stun_server stun:127.0.0.1;\n",
+            "    webrtc_stun_refresh 0;\n",
+            "    webrtc_candidate_ip localhost;\n",
+        ]:
+            wd = tempfile.mkdtemp(prefix="ngx_cfg_ok_")
+            cp = write_minimal_webrtc_conf(wd, load_module_line, base_port + 30, base_port + 31, base_port + 32, valid_lines)
+            subprocess.run([ngx_bin, "-p", wd, "-c", cp, "-t"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+
+        for bad_lines in [
+            "    webrtc_stun_server turn:127.0.0.1:3478;\n",
+            "    webrtc_stun_server stuns:127.0.0.1:5349;\n",
+            "    webrtc_stun_server stun:127.0.0.1:3478/badpath;\n",
+            "    webrtc_stun_refresh 10ms;\n",
+            "    webrtc_candidate_ip http://127.0.0.1;\n",
+            "    webrtc_candidate_ip 127.0.0.1:8000;\n",
+        ]:
+            wd = tempfile.mkdtemp(prefix="ngx_cfg_bad_")
+            cp = write_minimal_webrtc_conf(wd, load_module_line, base_port + 30, base_port + 31, base_port + 32, bad_lines)
+            res = subprocess.run([ngx_bin, "-p", wd, "-c", cp, "-t"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            assert res.returncode != 0, f"Expected nginx -t failure for: {bad_lines.strip()}"
+        print(f"  [PASS] {label} nginx -t config validation (valid/invalid STUN & candidate_ip)")
+    finally:
+        mock_stun.close()
+
+
 if __name__ == "__main__":
     run_suite_for_binary("STATIC", STATIC_NGX, "", 19350)
+    run_stun_discovery_tests("STATIC", STATIC_NGX, "", 19400)
     run_suite_for_binary("DYNAMIC", DYNAMIC_NGX, f"load_module {DYNAMIC_SO};", 19360)
+    run_stun_discovery_tests("DYNAMIC", DYNAMIC_NGX, f"load_module {DYNAMIC_SO};", 19450)
     print("\nALL STATIC AND DYNAMIC E2E TESTS PASSED!")

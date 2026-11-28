@@ -27,9 +27,16 @@
 #define NGX_WEBRTC_BFRAME_PASS       1
 #define NGX_WEBRTC_BFRAME_DROP       2
 
+#define NGX_WEBRTC_STUN_MAX_ADDRS    8
+
 typedef struct {
     ngx_uint_t                 udp_port;
     ngx_str_t                  candidate_ip;
+    ngx_flag_t                 candidate_ip_explicit;
+    ngx_str_t                  stun_server;
+    struct sockaddr_in         stun_addrs[NGX_WEBRTC_STUN_MAX_ADDRS];
+    ngx_uint_t                 stun_naddrs;
+    ngx_msec_t                 stun_refresh;
     ngx_str_t                  dtls_cert;
     ngx_str_t                  dtls_key;
     ngx_msec_t                 timeout;
