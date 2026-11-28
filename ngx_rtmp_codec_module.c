@@ -31,6 +31,10 @@ static ngx_int_t ngx_rtmp_codec_parse_aac_header(ngx_rtmp_session_t *s,
        ngx_chain_t *in);
 static ngx_int_t ngx_rtmp_codec_parse_avc_header(ngx_rtmp_session_t *s,
        ngx_chain_t *in);
+static ngx_int_t ngx_rtmp_codec_parse_hevc_header(ngx_rtmp_session_t *s,
+       ngx_chain_t *in);
+static ngx_int_t ngx_rtmp_codec_parse_av1_header(ngx_rtmp_session_t *s,
+       ngx_chain_t *in);
 #if (NGX_DEBUG)
 static void ngx_rtmp_codec_dump_header(ngx_rtmp_session_t *s, const char *type,
        ngx_chain_t *in);
@@ -123,6 +127,12 @@ video_codecs[] = {
     "On2-VP6-Alpha",
     "ScreenVideo2",
     "H264",
+    "",
+    "",
+    "",
+    "",
+    "HEVC",
+    "AV1",
 };
 
 
@@ -236,18 +246,33 @@ ngx_rtmp_codec_av(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
         }
 
     } else {
-        ctx->video_codec_id = (fmt & 0x0f);
+        if (ngx_rtmp_is_ex_video_header(in)) {
+            uint32_t  fourcc = ngx_rtmp_get_ex_video_fourcc(in);
+            if (fourcc == NGX_RTMP_FOURCC_HEVC) {
+                ctx->video_codec_id = NGX_RTMP_VIDEO_H265;
+            } else if (fourcc == NGX_RTMP_FOURCC_AV1) {
+                ctx->video_codec_id = NGX_RTMP_VIDEO_AV1;
+            } else {
+                ctx->video_codec_id = 0;
+            }
+        } else {
+            ctx->video_codec_id = (fmt & 0x0f);
+        }
     }
 
-    /* save AVC/AAC header */
+    /* save AVC/HEVC/AV1/AAC header */
     if (in->buf->last - in->buf->pos < 3) {
         return NGX_OK;
     }
 
-    /* PacketType = 0, FLV TAG MUST be sequence header */
-    /* PacketType = 1, FLV TAG MAY be AVC NALU or AAC Raw */
-    if (!ngx_rtmp_is_codec_header(in)) {
-        return NGX_OK;
+    if (h->type == NGX_RTMP_MSG_AUDIO) {
+        if (!ngx_rtmp_is_codec_header(in)) {
+            return NGX_OK;
+        }
+    } else {
+        if (!ngx_rtmp_is_video_codec_header(in)) {
+            return NGX_OK;
+        }
     }
 
     header = NULL;
@@ -264,6 +289,16 @@ ngx_rtmp_codec_av(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
         if (ctx->video_codec_id == NGX_RTMP_VIDEO_H264) {
             header = &ctx->avc_header;
             if (ngx_rtmp_codec_parse_avc_header(s, in) == NGX_ERROR) {
+                return NGX_ERROR;
+            }
+        } else if (ctx->video_codec_id == NGX_RTMP_VIDEO_H265) {
+            header = &ctx->avc_header;
+            if (ngx_rtmp_codec_parse_hevc_header(s, in) == NGX_ERROR) {
+                return NGX_ERROR;
+            }
+        } else if (ctx->video_codec_id == NGX_RTMP_VIDEO_AV1) {
+            header = &ctx->avc_header;
+            if (ngx_rtmp_codec_parse_av1_header(s, in) == NGX_ERROR) {
                 return NGX_ERROR;
             }
         }
@@ -374,6 +409,79 @@ ngx_rtmp_codec_parse_aac_header(ngx_rtmp_session_t *s, ngx_chain_t *in)
                    "codec: aac header profile=%ui, "
                    "sample_rate=%ui, chan_conf=%ui",
                    ctx->aac_profile, ctx->sample_rate, ctx->aac_chan_conf);
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_rtmp_codec_parse_hevc_header(ngx_rtmp_session_t *s, ngx_chain_t *in)
+{
+    ngx_rtmp_codec_ctx_t   *ctx;
+    const u_char           *p;
+    size_t                  len;
+
+    ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_codec_module);
+    len = (size_t) (in->buf->last - in->buf->pos);
+
+    /* Enhanced FLV header (5 bytes) + HEVCDecoderConfigurationRecord (>= 23 bytes) */
+    if (in->buf->last < in->buf->pos ||
+        (size_t) (in->buf->last - in->buf->pos) < 5 + 23)
+    {
+        ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
+                      "codec: invalid HEVC sequence header size=%uz", len);
+        return NGX_ERROR;
+    }
+
+    p = in->buf->pos + 5;
+    ctx->avc_profile = (ngx_uint_t) (p[1] & 0x1f);
+    ctx->avc_level = (ngx_uint_t) p[12];
+    ctx->avc_nal_bytes = (ngx_uint_t) ((p[21] & 0x03) + 1);
+    if (ctx->avc_nal_bytes != 3 && ctx->avc_nal_bytes != 4) {
+        ctx->avc_nal_bytes = 4;
+    }
+
+    ngx_log_debug3(NGX_LOG_DEBUG_RTMP, s->connection->log, 0,
+                   "codec: hevc header profile=%ui, level=%ui, nal_bytes=%ui",
+                   ctx->avc_profile, ctx->avc_level, ctx->avc_nal_bytes);
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_rtmp_codec_parse_av1_header(ngx_rtmp_session_t *s, ngx_chain_t *in)
+{
+    ngx_rtmp_codec_ctx_t   *ctx;
+    const u_char           *p;
+    size_t                  len;
+
+    ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_codec_module);
+    len = (size_t) (in->buf->last - in->buf->pos);
+
+    /* Enhanced FLV header (5 bytes) + AV1CodecConfigurationRecord (>= 4 bytes) */
+    if (in->buf->last < in->buf->pos ||
+        (size_t) (in->buf->last - in->buf->pos) < 5 + 4)
+    {
+        ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
+                      "codec: invalid AV1 sequence header size=%uz", len);
+        return NGX_ERROR;
+    }
+
+    p = in->buf->pos + 5;
+    if (p[0] != 0x81) {
+        ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
+                      "codec: invalid av1C marker/version=0x%02xi",
+                      (ngx_uint_t) p[0]);
+        return NGX_ERROR;
+    }
+    ctx->avc_profile = (ngx_uint_t) ((p[1] >> 5) & 0x07);
+    ctx->avc_level = (ngx_uint_t) (p[1] & 0x1f);
+    ctx->avc_nal_bytes = 4;
+
+    ngx_log_debug2(NGX_LOG_DEBUG_RTMP, s->connection->log, 0,
+                   "codec: av1 header profile=%ui, level=%ui",
+                   ctx->avc_profile, ctx->avc_level);
 
     return NGX_OK;
 }

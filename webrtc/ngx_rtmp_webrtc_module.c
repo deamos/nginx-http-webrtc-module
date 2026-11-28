@@ -26,7 +26,7 @@ static char *ngx_rtmp_webrtc_merge_app_conf(ngx_conf_t *cf,
 static ngx_int_t ngx_rtmp_webrtc_postconfiguration(ngx_conf_t *cf);
 
 static void ngx_rtmp_webrtc_udp_recv(ngx_event_t *rev);
-static void ngx_rtmp_webrtc_timeout_handler(ngx_event_t *ev);
+static void ngx_rtmp_webrtc_sweep_handler(ngx_event_t *ev);
 static void ngx_rtmp_webrtc_dtls_timer_handler(ngx_event_t *ev);
 static void ngx_rtmp_webrtc_pli_timer_handler(ngx_event_t *ev);
 static ngx_int_t ngx_rtmp_webrtc_disconnect(ngx_rtmp_session_t *s,
@@ -60,6 +60,25 @@ ngx_rtmp_live_proc_handler_t  ngx_rtmp_webrtc_proc_handler = {
 static ngx_rtmp_publish_pt         next_publish;
 static ngx_rtmp_play_pt            next_play;
 
+#define NGX_WEBRTC_HASH_BUCKETS     1024
+#define NGX_WEBRTC_HASH_MASK        (NGX_WEBRTC_HASH_BUCKETS - 1)
+#define NGX_WEBRTC_UDP_BATCH        32
+#define NGX_WEBRTC_UDP_RECV_BUDGET  256
+#define NGX_WEBRTC_PLI_COALESCE_MS  500
+
+/* Batched UDP send buffer (stored in worker struct to avoid 49KB stack frames on musl/Alpine) */
+typedef struct {
+    ngx_uint_t               count;
+    u_char                   bufs[NGX_WEBRTC_UDP_BATCH][NGX_WEBRTC_RTP_MAX_PACKET + 32];
+#if defined(__linux__) && defined(MSG_DONTWAIT)
+    struct iovec             iovs[NGX_WEBRTC_UDP_BATCH];
+    struct mmsghdr           msgs[NGX_WEBRTC_UDP_BATCH];
+#else
+    ngx_webrtc_session_t    *subs[NGX_WEBRTC_UDP_BATCH];
+    size_t                   lens[NGX_WEBRTC_UDP_BATCH];
+#endif
+} ngx_webrtc_send_batch_t;
+
 /* Per-worker runtime state */
 typedef struct {
     ngx_socket_t             udp_fd;
@@ -69,6 +88,11 @@ typedef struct {
     u_char                   candidate_ip_buf[64];
     ngx_webrtc_dtls_ctx_t    dtls_ctx;
     ngx_webrtc_session_t    *sessions;
+    ngx_webrtc_session_t    *id_buckets[NGX_WEBRTC_HASH_BUCKETS];
+    ngx_webrtc_session_t    *ufrag_buckets[NGX_WEBRTC_HASH_BUCKETS];
+    ngx_webrtc_session_t    *peer_buckets[NGX_WEBRTC_HASH_BUCKETS];
+    ngx_webrtc_send_batch_t  send_batch;
+    ngx_event_t              sweep_evt;
     ngx_uint_t               session_count;
     ngx_uint_t               max_sessions;
     ngx_msec_t               timeout;
@@ -439,8 +463,23 @@ ngx_rtmp_webrtc_worker_init(ngx_cycle_t *cycle)
     }
 
     (void) setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-    (void) setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-    (void) setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &rcvbuf, sizeof(rcvbuf));
+    {
+        static const int  buf_sizes[] = { 16 * 1024 * 1024, 8 * 1024 * 1024,
+                                          4 * 1024 * 1024 };
+        ngx_uint_t        bi;
+        for (bi = 0; bi < 3; bi++) {
+            rcvbuf = buf_sizes[bi];
+            if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)) == 0) {
+                break;
+            }
+        }
+        for (bi = 0; bi < 3; bi++) {
+            rcvbuf = buf_sizes[bi];
+            if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &rcvbuf, sizeof(rcvbuf)) == 0) {
+                break;
+            }
+        }
+    }
 
     if (ngx_nonblocking(fd) == -1) {
         ngx_log_error(NGX_LOG_ERR, cycle->log, ngx_socket_errno,
@@ -499,6 +538,11 @@ ngx_rtmp_webrtc_worker_init(ngx_cycle_t *cycle)
         ngx_webrtc_worker.candidate_ip.data = ngx_webrtc_worker.candidate_ip_buf;
     }
 
+    ngx_webrtc_worker.sweep_evt.log = cycle->log;
+    ngx_webrtc_worker.sweep_evt.handler = ngx_rtmp_webrtc_sweep_handler;
+    ngx_webrtc_worker.sweep_evt.cancelable = 1;
+    ngx_add_timer(&ngx_webrtc_worker.sweep_evt, 2000);
+
     ngx_webrtc_worker.initialized = 1;
 
     ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
@@ -514,6 +558,10 @@ ngx_rtmp_webrtc_worker_exit(ngx_cycle_t *cycle)
 {
     if (!ngx_webrtc_worker.initialized) {
         return;
+    }
+
+    if (ngx_webrtc_worker.sweep_evt.timer_set) {
+        ngx_del_timer(&ngx_webrtc_worker.sweep_evt);
     }
 
     if (ngx_webrtc_worker.udp_conn) {
@@ -685,7 +733,44 @@ ngx_rtmp_webrtc_dtls_send_cb(void *data, const u_char *buf, size_t len)
 }
 
 
-/* ===== Session Registry Lookup ===== */
+/* ===== O(1) Session Registry Hash Tables ===== */
+
+static ngx_uint_t
+ngx_webrtc_hash_bytes(const u_char *data, size_t len)
+{
+    uint32_t  h = 2166136261U;
+    size_t    i;
+
+    for (i = 0; i < len; i++) {
+        h ^= data[i];
+        h *= 16777619U;
+    }
+
+    return (ngx_uint_t) (h & NGX_WEBRTC_HASH_MASK);
+}
+
+
+static ngx_uint_t
+ngx_webrtc_hash_sockaddr(const struct sockaddr *a)
+{
+    if (a->sa_family == AF_INET) {
+        const struct sockaddr_in  *sa = (const struct sockaddr_in *) a;
+        uint32_t  h = (uint32_t) sa->sin_addr.s_addr ^
+                      ((uint32_t) sa->sin_port * 2654435761U);
+        h ^= h >> 16;
+        return (ngx_uint_t) (h & NGX_WEBRTC_HASH_MASK);
+    }
+#if (NGX_HAVE_INET6)
+    if (a->sa_family == AF_INET6) {
+        const struct sockaddr_in6  *sa6 = (const struct sockaddr_in6 *) a;
+        ngx_uint_t  h = ngx_webrtc_hash_bytes(
+            (const u_char *) &sa6->sin6_addr, 16);
+        return (h ^ (ngx_uint_t) sa6->sin6_port) & NGX_WEBRTC_HASH_MASK;
+    }
+#endif
+    return 0;
+}
+
 
 static ngx_flag_t
 ngx_webrtc_sockaddr_eq(const struct sockaddr *a, const struct sockaddr *b)
@@ -712,12 +797,79 @@ ngx_webrtc_sockaddr_eq(const struct sockaddr *a, const struct sockaddr *b)
 }
 
 
+static void
+ngx_rtmp_webrtc_link_session(ngx_webrtc_session_t *ws)
+{
+    ngx_uint_t  ib = ngx_webrtc_hash_bytes(ws->id, ws->id_len);
+    ngx_uint_t  ub = ngx_webrtc_hash_bytes(ws->local_ufrag, ws->local_ufrag_len);
+
+    ws->next = ngx_webrtc_worker.sessions;
+    ws->prev = &ngx_webrtc_worker.sessions;
+    if (ngx_webrtc_worker.sessions) {
+        ngx_webrtc_worker.sessions->prev = &ws->next;
+    }
+    ngx_webrtc_worker.sessions = ws;
+
+    ws->id_next = ngx_webrtc_worker.id_buckets[ib];
+    ws->id_prev = &ngx_webrtc_worker.id_buckets[ib];
+    if (ws->id_next) {
+        ws->id_next->id_prev = &ws->id_next;
+    }
+    ngx_webrtc_worker.id_buckets[ib] = ws;
+
+    ws->ufrag_next = ngx_webrtc_worker.ufrag_buckets[ub];
+    ws->ufrag_prev = &ngx_webrtc_worker.ufrag_buckets[ub];
+    if (ws->ufrag_next) {
+        ws->ufrag_next->ufrag_prev = &ws->ufrag_next;
+    }
+    ngx_webrtc_worker.ufrag_buckets[ub] = ws;
+
+    ngx_webrtc_worker.session_count++;
+}
+
+
+static void
+ngx_rtmp_webrtc_update_peer_addr(ngx_webrtc_session_t *ws,
+    const struct sockaddr *peer, socklen_t peer_len)
+{
+    ngx_uint_t  pb;
+
+    if (ws->peer_addr_set &&
+        ngx_webrtc_sockaddr_eq((struct sockaddr *) &ws->peer_addr, peer))
+    {
+        return;
+    }
+
+    if (ws->peer_prev) {
+        *ws->peer_prev = ws->peer_next;
+        if (ws->peer_next) {
+            ws->peer_next->peer_prev = ws->peer_prev;
+        }
+        ws->peer_prev = NULL;
+        ws->peer_next = NULL;
+    }
+
+    ngx_memcpy(&ws->peer_addr, peer, peer_len);
+    ws->peer_addrlen = peer_len;
+    ws->peer_addr_set = 1;
+
+    pb = ngx_webrtc_hash_sockaddr(peer);
+    ws->peer_next = ngx_webrtc_worker.peer_buckets[pb];
+    ws->peer_prev = &ngx_webrtc_worker.peer_buckets[pb];
+    if (ws->peer_next) {
+        ws->peer_next->peer_prev = &ws->peer_next;
+    }
+    ngx_webrtc_worker.peer_buckets[pb] = ws;
+}
+
+
 static ngx_webrtc_session_t *
 ngx_rtmp_webrtc_find_by_ufrag(const u_char *ufrag, size_t len)
 {
+    ngx_uint_t             b = ngx_webrtc_hash_bytes(ufrag, len);
     ngx_webrtc_session_t  *ws;
 
-    for (ws = ngx_webrtc_worker.sessions; ws; ws = ws->next) {
+    for (ws = ngx_webrtc_worker.ufrag_buckets[b]; ws; ws = ws->ufrag_next) {
         if (ws->local_ufrag_len == len &&
             CRYPTO_memcmp(ws->local_ufrag, ufrag, len) == 0)
         {
@@ -732,9 +884,10 @@ ngx_rtmp_webrtc_find_by_ufrag(const u_char *ufrag, size_t len)
 static ngx_webrtc_session_t *
 ngx_rtmp_webrtc_find_by_peer(const struct sockaddr *addr)
 {
+    ngx_uint_t             b = ngx_webrtc_hash_sockaddr(addr);
     ngx_webrtc_session_t  *ws;
 
-    for (ws = ngx_webrtc_worker.sessions; ws; ws = ws->next) {
+    for (ws = ngx_webrtc_worker.peer_buckets[b]; ws; ws = ws->peer_next) {
         if (ws->peer_addr_set &&
             ngx_webrtc_sockaddr_eq((struct sockaddr *) &ws->peer_addr, addr))
         {
@@ -749,9 +902,10 @@ ngx_rtmp_webrtc_find_by_peer(const struct sockaddr *addr)
 ngx_webrtc_session_t *
 ngx_rtmp_webrtc_find_session_by_id(ngx_str_t *id)
 {
+    ngx_uint_t             b = ngx_webrtc_hash_bytes(id->data, id->len);
     ngx_webrtc_session_t  *ws;
 
-    for (ws = ngx_webrtc_worker.sessions; ws; ws = ws->next) {
+    for (ws = ngx_webrtc_worker.id_buckets[b]; ws; ws = ws->id_next) {
         if (ws->id_len == id->len &&
             CRYPTO_memcmp(ws->id, id->data, id->len) == 0)
         {
@@ -782,6 +936,33 @@ ngx_rtmp_webrtc_get_session(ngx_rtmp_session_t *s)
 static void
 ngx_rtmp_webrtc_unlink_session(ngx_webrtc_session_t *ws)
 {
+    if (ws->id_prev) {
+        *ws->id_prev = ws->id_next;
+        if (ws->id_next) {
+            ws->id_next->id_prev = ws->id_prev;
+        }
+        ws->id_prev = NULL;
+        ws->id_next = NULL;
+    }
+
+    if (ws->ufrag_prev) {
+        *ws->ufrag_prev = ws->ufrag_next;
+        if (ws->ufrag_next) {
+            ws->ufrag_next->ufrag_prev = ws->ufrag_prev;
+        }
+        ws->ufrag_prev = NULL;
+        ws->ufrag_next = NULL;
+    }
+
+    if (ws->peer_prev) {
+        *ws->peer_prev = ws->peer_next;
+        if (ws->peer_next) {
+            ws->peer_next->peer_prev = ws->peer_prev;
+        }
+        ws->peer_prev = NULL;
+        ws->peer_next = NULL;
+    }
+
     if (ws->prev) {
         *ws->prev = ws->next;
         if (ws->next) {
@@ -863,9 +1044,6 @@ ngx_rtmp_webrtc_close_session(ngx_rtmp_session_t *s)
         ngx_http_webrtc_finish_request(ws, NGX_ERROR);
     }
 
-    if (ws->timeout_evt.timer_set) {
-        ngx_del_timer(&ws->timeout_evt);
-    }
     if (ws->dtls_evt.timer_set) {
         ngx_del_timer(&ws->dtls_evt);
     }
@@ -916,34 +1094,39 @@ ngx_rtmp_webrtc_set_status(ngx_rtmp_session_t *s, unsigned active)
         ws->active = active;
         if (!active) {
             ws->wait_key_done = 0;
+            ws->video_seq_synced = 0;
         }
     }
 }
 
 
 static void
-ngx_rtmp_webrtc_timeout_handler(ngx_event_t *ev)
+ngx_rtmp_webrtc_sweep_handler(ngx_event_t *ev)
 {
-    ngx_webrtc_session_t  *ws = ev->data;
+    ngx_webrtc_session_t  *ws, *next;
     ngx_msec_t             limit;
 
-    if (ws->closing) {
-        return;
+    for (ws = ngx_webrtc_worker.sessions; ws; ws = next) {
+        next = ws->next;
+        if (ws->closing) {
+            continue;
+        }
+
+        limit = ws->srtp_ready
+            ? ngx_webrtc_worker.timeout
+            : ngx_min(ngx_webrtc_worker.timeout, (ngx_msec_t) 8000);
+
+        if (ngx_current_msec - ws->last_rx_msec >= limit) {
+            ngx_log_error(NGX_LOG_INFO, ws->dummy_conn->log, 0,
+                "webrtc: session id=%*s timed out (%Mms idle, srtp=%i)",
+                ws->id_len, ws->id, limit, ws->srtp_ready);
+            ngx_rtmp_finalize_session(ws->s);
+        }
     }
 
-    limit = ws->srtp_ready
-        ? ngx_webrtc_worker.timeout
-        : ngx_min(ngx_webrtc_worker.timeout, (ngx_msec_t) 8000);
-
-    if (ngx_current_msec - ws->last_rx_msec >= limit) {
-        ngx_log_error(NGX_LOG_INFO, ws->dummy_conn->log, 0,
-            "webrtc: session id=%*s timed out (%Mms idle, srtp=%i)",
-            ws->id_len, ws->id, limit, ws->srtp_ready);
-        ngx_rtmp_finalize_session(ws->s);
-        return;
+    if (ngx_webrtc_worker.initialized) {
+        ngx_add_timer(&ngx_webrtc_worker.sweep_evt, 2000);
     }
-
-    ngx_add_timer(&ws->timeout_evt, 2000);
 }
 
 
@@ -1022,6 +1205,22 @@ ngx_rtmp_webrtc_inject_rtmp_msg(ngx_rtmp_session_t *s, uint8_t msg_type,
 }
 
 
+static ngx_webrtc_video_codec_e
+ngx_rtmp_webrtc_codec_from_rtmp(ngx_uint_t rtmp_cid)
+{
+    switch (rtmp_cid) {
+    case NGX_RTMP_VIDEO_H264:
+        return NGX_WEBRTC_VIDEO_H264;
+    case NGX_RTMP_VIDEO_H265:
+        return NGX_WEBRTC_VIDEO_H265;
+    case NGX_RTMP_VIDEO_AV1:
+        return NGX_WEBRTC_VIDEO_AV1;
+    default:
+        return NGX_WEBRTC_VIDEO_NONE;
+    }
+}
+
+
 static void
 ngx_rtmp_webrtc_inject_metadata(ngx_webrtc_session_t *ws)
 {
@@ -1034,6 +1233,12 @@ ngx_rtmp_webrtc_inject_metadata(ngx_webrtc_session_t *ws)
     double                     width = 0, height = 0;
     uint8_t                    stereo = 1;
     ngx_flag_t                 has_rtmp_audio = 0;
+
+    if (ws->video_codec == NGX_WEBRTC_VIDEO_H265) {
+        vcodec = (double) NGX_RTMP_FOURCC_HEVC;
+    } else if (ws->video_codec == NGX_WEBRTC_VIDEO_AV1) {
+        vcodec = (double) NGX_RTMP_FOURCC_AV1;
+    }
 
     static ngx_rtmp_amf_elt_t  meta_props_av[] = {
         { NGX_RTMP_AMF_NUMBER, ngx_string("width"), NULL, 0 },
@@ -1132,11 +1337,15 @@ ngx_rtmp_webrtc_flv_avc_cb(void *ctx, const u_char *flv_body, size_t flv_len,
     ngx_webrtc_session_t  *ws = ctx;
     ngx_int_t              rc;
 
-    if (!is_seq_hdr && flv_len >= 2 && flv_body[0] == 0x17) {
+    if (!is_seq_hdr && flv_len >= 2 &&
+        (flv_body[0] == 0x17 ||
+         ((flv_body[0] & NGX_RTMP_VIDEO_EX_HEADER_BIT) &&
+          ((flv_body[0] & 0x70) >> 4) == NGX_RTMP_VIDEO_KEY_FRAME)))
+    {
         ws->keyframe_count++;
         if (ws->keyframe_count == 1) {
             ngx_log_error(NGX_LOG_INFO, ws->dummy_conn->log, 0,
-                "webrtc: WHIP first IDR keyframe bridged (len=%uz dts=%uD)",
+                "webrtc: WHIP first keyframe bridged (len=%uz dts=%uD)",
                 flv_len, dts_ms);
         }
     }
@@ -1162,21 +1371,79 @@ ngx_rtmp_webrtc_flv_aac_cb(void *ctx, const u_char *flv_body, size_t flv_len,
 }
 
 
-/* ===== Send single RTP packet to a WHEP subscriber (encrypt + NACK store + UDP) ===== */
+/* ===== Batched UDP Send Helper (sendmmsg on Linux, sendto fallback) ===== */
 
-static ngx_int_t
-ngx_rtmp_webrtc_send_rtp_to_sub(ngx_webrtc_session_t *sub_ws,
-    ngx_flag_t is_video, uint8_t marker, uint32_t rtp_ts,
+static void
+ngx_rtmp_webrtc_batch_flush(ngx_webrtc_send_batch_t *batch)
+{
+    if (batch->count == 0) {
+        return;
+    }
+
+#if defined(__linux__) && defined(MSG_DONTWAIT)
+    (void) sendmmsg(ngx_webrtc_worker.udp_fd, batch->msgs,
+                    (unsigned int) batch->count, MSG_DONTWAIT);
+#else
+    {
+        ngx_uint_t  i;
+        for (i = 0; i < batch->count; i++) {
+            (void) ngx_rtmp_webrtc_udp_send(batch->subs[i], batch->bufs[i],
+                                            batch->lens[i]);
+        }
+    }
+#endif
+    batch->count = 0;
+}
+
+
+static uint16_t
+ngx_rtmp_webrtc_pub_nack_store(ngx_rtmp_session_t *pub_s,
+    ngx_rtmp_webrtc_ctx_t *pub_wctx, uint8_t marker, uint32_t rtp_ts,
     const u_char *payload, size_t payload_len)
 {
-    u_char    pkt[NGX_WEBRTC_RTP_MAX_PACKET + 32];
+    uint16_t  pub_seq = pub_wctx->video_pub_seq++;
+
+    if (!ngx_webrtc_worker.nack || pub_s == NULL || pub_s->connection == NULL ||
+        payload_len + NGX_WEBRTC_RTP_HEADER_SIZE > NGX_WEBRTC_RTP_MAX_PACKET)
+    {
+        return pub_seq;
+    }
+
+    if (pub_wctx->nack_buf.slots == NULL && !pub_wctx->nack_init_tried) {
+        pub_wctx->nack_init_tried = 1;
+        (void) ngx_webrtc_nack_buf_init(&pub_wctx->nack_buf,
+            pub_s->connection->pool, ngx_webrtc_worker.nack_buffer_size);
+    }
+
+    if (pub_wctx->nack_buf.slots != NULL) {
+        u_char  canon[NGX_WEBRTC_RTP_MAX_PACKET];
+        size_t  clen = ngx_webrtc_rtp_build(canon, 0, marker, pub_seq, rtp_ts,
+                                            0, payload, payload_len);
+        ngx_webrtc_nack_buf_store(&pub_wctx->nack_buf, pub_seq, canon, clen);
+    }
+
+    return pub_seq;
+}
+
+
+/* ===== Send single RTP packet to a WHEP subscriber (encrypt + batched UDP) ===== */
+
+static ngx_int_t
+ngx_rtmp_webrtc_send_rtp_to_sub_ex(ngx_webrtc_session_t *sub_ws,
+    ngx_flag_t is_video, uint8_t marker, uint32_t rtp_ts,
+    const u_char *payload, size_t payload_len,
+    ngx_flag_t use_pub_seq, uint16_t pub_seq,
+    ngx_webrtc_send_batch_t *batch)
+{
+    u_char    local_pkt[NGX_WEBRTC_RTP_MAX_PACKET + 32];
+    u_char   *pkt;
     size_t    pkt_len;
     uint8_t   pt;
     uint16_t  seq;
     uint32_t  ssrc;
 
     if (!sub_ws->srtp_ready || !sub_ws->peer_addr_set ||
-        payload_len + NGX_WEBRTC_RTP_HEADER_SIZE + 20 > sizeof(pkt))
+        payload_len + NGX_WEBRTC_RTP_HEADER_SIZE + 20 > sizeof(local_pkt))
     {
         return NGX_OK;
     }
@@ -1185,8 +1452,17 @@ ngx_rtmp_webrtc_send_rtp_to_sub(ngx_webrtc_session_t *sub_ws,
         if (!sub_ws->has_video) {
             return NGX_OK;
         }
-        pt   = sub_ws->video_pt;
-        seq  = sub_ws->video_seq++;
+        pt = sub_ws->video_pt;
+        if (use_pub_seq) {
+            if (!sub_ws->video_seq_synced) {
+                sub_ws->video_seq_offset = (uint16_t) (sub_ws->video_seq - pub_seq);
+                sub_ws->video_seq_synced = 1;
+            }
+            seq = (uint16_t) (pub_seq + sub_ws->video_seq_offset);
+            sub_ws->video_seq = (uint16_t) (seq + 1);
+        } else {
+            seq = sub_ws->video_seq++;
+        }
         ssrc = sub_ws->video_ssrc_local;
     } else {
         if (!sub_ws->has_audio) {
@@ -1197,19 +1473,53 @@ ngx_rtmp_webrtc_send_rtp_to_sub(ngx_webrtc_session_t *sub_ws,
         ssrc = sub_ws->audio_ssrc_local;
     }
 
+    if (batch != NULL) {
+        if (batch->count >= NGX_WEBRTC_UDP_BATCH) {
+            ngx_rtmp_webrtc_batch_flush(batch);
+        }
+        pkt = batch->bufs[batch->count];
+    } else {
+        pkt = local_pkt;
+    }
+
     pkt_len = ngx_webrtc_rtp_build(pkt, pt, marker, seq, rtp_ts, ssrc,
                                    payload, payload_len);
-
-    if (is_video && ngx_webrtc_worker.nack) {
-        ngx_webrtc_nack_buf_store(&sub_ws->nack_buf, seq, pkt, pkt_len);
-    }
 
     if (ngx_webrtc_srtp_protect(&sub_ws->srtp_out, pkt, &pkt_len) != NGX_OK) {
         return NGX_ERROR;
     }
 
     sub_ws->pkt_sent++;
+
+    if (batch != NULL) {
+        ngx_uint_t  idx = batch->count++;
+#if defined(__linux__) && defined(MSG_DONTWAIT)
+        sub_ws->bytes_sent += pkt_len;
+        ngx_memzero(&batch->msgs[idx], sizeof(batch->msgs[idx]));
+        batch->iovs[idx].iov_base = pkt;
+        batch->iovs[idx].iov_len = pkt_len;
+        batch->msgs[idx].msg_hdr.msg_name = &sub_ws->peer_addr;
+        batch->msgs[idx].msg_hdr.msg_namelen = sub_ws->peer_addrlen;
+        batch->msgs[idx].msg_hdr.msg_iov = &batch->iovs[idx];
+        batch->msgs[idx].msg_hdr.msg_iovlen = 1;
+#else
+        batch->subs[idx] = sub_ws;
+        batch->lens[idx] = pkt_len;
+#endif
+        return NGX_OK;
+    }
+
     return ngx_rtmp_webrtc_udp_send(sub_ws, pkt, pkt_len);
+}
+
+
+static ngx_int_t
+ngx_rtmp_webrtc_send_rtp_to_sub(ngx_webrtc_session_t *sub_ws,
+    ngx_flag_t is_video, uint8_t marker, uint32_t rtp_ts,
+    const u_char *payload, size_t payload_len)
+{
+    return ngx_rtmp_webrtc_send_rtp_to_sub_ex(sub_ws, is_video, marker, rtp_ts,
+                                              payload, payload_len, 0, 0, NULL);
 }
 
 
@@ -1219,24 +1529,59 @@ static void
 ngx_rtmp_webrtc_fastpath_forward(ngx_webrtc_session_t *pub_ws,
     ngx_flag_t is_video, const ngx_webrtc_rtp_pkt_t *pkt)
 {
-    ngx_rtmp_live_ctx_t   *pub_lctx, *pctx;
-    ngx_webrtc_session_t  *sub_ws;
-    ngx_flag_t             is_key = 0;
+    ngx_rtmp_live_ctx_t     *pub_lctx, *pctx;
+    ngx_rtmp_webrtc_ctx_t   *pub_wctx;
+    ngx_webrtc_session_t    *sub_ws;
+    ngx_flag_t               is_key = 0;
+    uint16_t                 pub_seq = 0;
+    ngx_webrtc_send_batch_t *batch = &ngx_webrtc_worker.send_batch;
 
     pub_lctx = ngx_rtmp_get_module_ctx(pub_ws->s, ngx_rtmp_live_module);
     if (pub_lctx == NULL || pub_lctx->stream == NULL) {
         return;
     }
 
+    pub_wctx = ngx_rtmp_get_module_ctx(pub_ws->s, ngx_rtmp_webrtc_module);
+    if (is_video && pub_wctx != NULL) {
+        pub_seq = ngx_rtmp_webrtc_pub_nack_store(pub_ws->s, pub_wctx,
+            pkt->marker, pkt->ts, pkt->payload, pkt->payload_len);
+    }
+
+    batch->count = 0;
+
     if (is_video && pkt->payload_len > 0) {
-        uint8_t  nt = pkt->payload[0] & 0x1f;
-        if (nt == 5 || nt == 7 || nt == 24) {
-            is_key = 1;
-        } else if (nt == 28 && pkt->payload_len >= 2 &&
-                   (pkt->payload[1] & 0x80) &&
-                   (pkt->payload[1] & 0x1f) == 5)
+        if (pub_ws->video_codec == NGX_WEBRTC_VIDEO_H264) {
+            uint8_t  nt = pkt->payload[0] & 0x1f;
+            if (nt == 5 || nt == 7 || nt == 24) {
+                is_key = 1;
+            } else if (nt == 28 && pkt->payload_len >= 2 &&
+                       (pkt->payload[1] & 0x80) &&
+                       (pkt->payload[1] & 0x1f) == 5)
+            {
+                is_key = 1;
+            }
+        } else if (pub_ws->video_codec == NGX_WEBRTC_VIDEO_H265 &&
+                   pkt->payload_len >= 2)
         {
-            is_key = 1;
+            uint8_t  nt = (pkt->payload[0] >> 1) & 0x3f;
+            if ((nt >= NGX_HEVC_NAL_BLA_W_LP && nt <= NGX_HEVC_NAL_CRA_NUT) ||
+                nt == NGX_HEVC_NAL_VPS || nt == NGX_HEVC_NAL_SPS ||
+                nt == NGX_HEVC_NAL_AP)
+            {
+                is_key = 1;
+            } else if (nt == NGX_HEVC_NAL_FU && pkt->payload_len >= 3 &&
+                       (pkt->payload[2] & 0x80))
+            {
+                uint8_t  ft = pkt->payload[2] & 0x3f;
+                if (ft >= NGX_HEVC_NAL_BLA_W_LP && ft <= NGX_HEVC_NAL_CRA_NUT) {
+                    is_key = 1;
+                }
+            }
+        } else if (pub_ws->video_codec == NGX_WEBRTC_VIDEO_AV1) {
+            /* AOM AV1 RTP aggregation header bit 3 (0x08) = N (new coded video seq) */
+            if (pkt->payload[0] & 0x08) {
+                is_key = 1;
+            }
         }
     }
 
@@ -1252,42 +1597,88 @@ ngx_rtmp_webrtc_fastpath_forward(ngx_webrtc_session_t *pub_ws,
             continue;
         }
 
+        if (is_video && sub_ws->video_codec != pub_ws->video_codec) {
+            continue;
+        }
+
         if (is_video && sub_ws->wait_key && !sub_ws->wait_key_done) {
             if (!is_key) {
                 continue;
             }
             sub_ws->wait_key_done = 1;
 
-            /* Inject cached SPS/PPS before IDR if this packet isn't SPS/STAP-A */
+            /* Inject cached parameter sets / sequence header before keyframe */
             if (pkt->payload_len > 0) {
-                uint8_t  nt = pkt->payload[0] & 0x1f;
-                if (nt != 7 && nt != 24) {
-                    if (pub_ws->h264_depack.sps_len > 0) {
-                        (void) ngx_rtmp_webrtc_send_rtp_to_sub(sub_ws, 1, 0,
-                            pkt->ts, pub_ws->h264_depack.sps,
-                            pub_ws->h264_depack.sps_len);
+                if (pub_ws->video_codec == NGX_WEBRTC_VIDEO_H264) {
+                    uint8_t  nt = pkt->payload[0] & 0x1f;
+                    if (nt != 7 && nt != 24) {
+                        if (pub_ws->depack.h264.sps_len > 0) {
+                            (void) ngx_rtmp_webrtc_send_rtp_to_sub_ex(sub_ws, 1, 0,
+                                pkt->ts, pub_ws->depack.h264.sps,
+                                pub_ws->depack.h264.sps_len, 0, 0, batch);
+                        }
+                        if (pub_ws->depack.h264.pps_len > 0) {
+                            (void) ngx_rtmp_webrtc_send_rtp_to_sub_ex(sub_ws, 1, 0,
+                                pkt->ts, pub_ws->depack.h264.pps,
+                                pub_ws->depack.h264.pps_len, 0, 0, batch);
+                        }
                     }
-                    if (pub_ws->h264_depack.pps_len > 0) {
-                        (void) ngx_rtmp_webrtc_send_rtp_to_sub(sub_ws, 1, 0,
-                            pkt->ts, pub_ws->h264_depack.pps,
-                            pub_ws->h264_depack.pps_len);
+                } else if (pub_ws->video_codec == NGX_WEBRTC_VIDEO_H265 &&
+                           pkt->payload_len >= 2)
+                {
+                    uint8_t  nt = (pkt->payload[0] >> 1) & 0x3f;
+                    if (nt != NGX_HEVC_NAL_VPS && nt != NGX_HEVC_NAL_SPS &&
+                        nt != NGX_HEVC_NAL_AP)
+                    {
+                        if (pub_ws->depack.h265.vps_len > 0) {
+                            (void) ngx_rtmp_webrtc_send_rtp_to_sub_ex(sub_ws, 1, 0,
+                                pkt->ts, pub_ws->depack.h265.vps,
+                                pub_ws->depack.h265.vps_len, 0, 0, batch);
+                        }
+                        if (pub_ws->depack.h265.sps_len > 0) {
+                            (void) ngx_rtmp_webrtc_send_rtp_to_sub_ex(sub_ws, 1, 0,
+                                pkt->ts, pub_ws->depack.h265.sps,
+                                pub_ws->depack.h265.sps_len, 0, 0, batch);
+                        }
+                        if (pub_ws->depack.h265.pps_len > 0) {
+                            (void) ngx_rtmp_webrtc_send_rtp_to_sub_ex(sub_ws, 1, 0,
+                                pkt->ts, pub_ws->depack.h265.pps,
+                                pub_ws->depack.h265.pps_len, 0, 0, batch);
+                        }
                     }
+                } else if (pub_ws->video_codec == NGX_WEBRTC_VIDEO_AV1 &&
+                           pub_ws->depack.av1.seq_hdr_raw_len > 0 &&
+                           pub_ws->depack.av1.seq_hdr_raw_len + 1 <= NGX_WEBRTC_RTP_MTU)
+                {
+                    u_char  sh_pkt[NGX_WEBRTC_AV1_MAX_SEQ_HDR + 1];
+                    sh_pkt[0] = 0x18; /* Z=0, Y=0, W=1, N=1 */
+                    ngx_memcpy(sh_pkt + 1, pub_ws->depack.av1.seq_hdr_raw,
+                               pub_ws->depack.av1.seq_hdr_raw_len);
+                    (void) ngx_rtmp_webrtc_send_rtp_to_sub_ex(sub_ws, 1, 0,
+                        pkt->ts, sh_pkt,
+                        pub_ws->depack.av1.seq_hdr_raw_len + 1, 0, 0, batch);
                 }
             }
         }
 
-        (void) ngx_rtmp_webrtc_send_rtp_to_sub(sub_ws, is_video, pkt->marker,
-            pkt->ts, pkt->payload, pkt->payload_len);
+        (void) ngx_rtmp_webrtc_send_rtp_to_sub_ex(sub_ws, is_video, pkt->marker,
+            pkt->ts, pkt->payload, pkt->payload_len,
+            (is_video && pub_wctx != NULL) ? 1 : 0, pub_seq, batch);
     }
+
+    ngx_rtmp_webrtc_batch_flush(batch);
 }
 
 
 /* ===== RTMP -> WebRTC Egress Broadcast (shared per publisher packet) ===== */
 
 typedef struct {
-    ngx_rtmp_live_stream_t  *stream;
-    ngx_flag_t               is_key;
-    ngx_uint_t               peers;
+    ngx_rtmp_session_t       *pub_s;
+    ngx_rtmp_webrtc_ctx_t    *pub_wctx;
+    ngx_rtmp_live_stream_t   *stream;
+    ngx_webrtc_video_codec_e  video_codec;
+    ngx_flag_t                is_key;
+    ngx_uint_t                peers;
 } ngx_webrtc_bcast_ctx_t;
 
 
@@ -1298,6 +1689,15 @@ ngx_rtmp_webrtc_bcast_video_cb(void *ctx, const u_char *payload,
     ngx_webrtc_bcast_ctx_t  *bc = ctx;
     ngx_rtmp_live_ctx_t     *pctx;
     ngx_webrtc_session_t    *sub_ws;
+    uint16_t                 pub_seq = 0;
+    ngx_webrtc_send_batch_t *batch = &ngx_webrtc_worker.send_batch;
+
+    if (bc->pub_wctx != NULL) {
+        pub_seq = ngx_rtmp_webrtc_pub_nack_store(bc->pub_s, bc->pub_wctx,
+            marker, rtp_ts, payload, payload_len);
+    }
+
+    batch->count = 0;
 
     for (pctx = bc->stream->ctx; pctx; pctx = pctx->next) {
         if (pctx->publishing || pctx->paused ||
@@ -1307,7 +1707,9 @@ ngx_rtmp_webrtc_bcast_video_cb(void *ctx, const u_char *payload,
         }
 
         sub_ws = ngx_rtmp_webrtc_get_session(pctx->session);
-        if (sub_ws == NULL || !sub_ws->srtp_ready || !sub_ws->has_video) {
+        if (sub_ws == NULL || !sub_ws->srtp_ready || !sub_ws->has_video ||
+            sub_ws->video_codec != bc->video_codec)
+        {
             continue;
         }
 
@@ -1318,13 +1720,15 @@ ngx_rtmp_webrtc_bcast_video_cb(void *ctx, const u_char *payload,
             sub_ws->wait_key_done = 1;
         }
 
-        if (ngx_rtmp_webrtc_send_rtp_to_sub(sub_ws, 1, marker, rtp_ts,
-                                            payload, payload_len) == NGX_OK)
+        if (ngx_rtmp_webrtc_send_rtp_to_sub_ex(sub_ws, 1, marker, rtp_ts,
+                payload, payload_len, bc->pub_wctx != NULL ? 1 : 0,
+                pub_seq, batch) == NGX_OK)
         {
             bc->peers++;
         }
     }
 
+    ngx_rtmp_webrtc_batch_flush(batch);
     return NGX_OK;
 }
 
@@ -1336,6 +1740,9 @@ ngx_rtmp_webrtc_bcast_opus_cb(void *ctx, const u_char *opus_data,
     ngx_webrtc_bcast_ctx_t  *bc = ctx;
     ngx_rtmp_live_ctx_t     *pctx;
     ngx_webrtc_session_t    *sub_ws;
+    ngx_webrtc_send_batch_t *batch = &ngx_webrtc_worker.send_batch;
+
+    batch->count = 0;
 
     for (pctx = bc->stream->ctx; pctx; pctx = pctx->next) {
         if (pctx->publishing || pctx->paused ||
@@ -1351,13 +1758,14 @@ ngx_rtmp_webrtc_bcast_opus_cb(void *ctx, const u_char *opus_data,
             continue;
         }
 
-        if (ngx_rtmp_webrtc_send_rtp_to_sub(sub_ws, 0, 0, rtp_ts,
-                                            opus_data, opus_len) == NGX_OK)
+        if (ngx_rtmp_webrtc_send_rtp_to_sub_ex(sub_ws, 0, 0, rtp_ts,
+                opus_data, opus_len, 0, 0, batch) == NGX_OK)
         {
             bc->peers++;
         }
     }
 
+    ngx_rtmp_webrtc_batch_flush(batch);
     return NGX_OK;
 }
 
@@ -1443,14 +1851,108 @@ ngx_rtmp_webrtc_broadcast_av(ngx_rtmp_session_t *pub_s,
     }
 
     ngx_memzero(&bc, sizeof(bc));
+    bc.pub_s = pub_s;
+    bc.pub_wctx = wctx;
     bc.stream = stream;
 
     if (h->type == NGX_RTMP_MSG_VIDEO) {
         ngx_flag_t  is_bframe = 0;
 
+        if (body[0] & NGX_RTMP_VIDEO_EX_HEADER_BIT) {
+            uint8_t   pkt_type;
+            uint32_t  fourcc;
+
+            if (body_len < 5) {
+                return 0;
+            }
+            pkt_type = body[0] & 0x0f;
+            fourcc = NGX_RTMP_FOURCC(body[1], body[2], body[3], body[4]);
+            bc.is_key = (((body[0] & 0x70) >> 4) == NGX_RTMP_VIDEO_KEY_FRAME)
+                        ? 1 : 0;
+
+            if (fourcc == NGX_RTMP_FOURCC_HEVC) {
+                if (pkt_type == NGX_RTMP_EX_PKT_SEQ_START) {
+                    if (ngx_webrtc_h265_parse_hvcc(body, body_len,
+                                                   &wctx->h265_cfg) == NGX_OK)
+                    {
+                        wctx->h265_cfg_ok = 1;
+                    }
+                    return 0;
+                }
+                if (!wctx->h265_cfg_ok && codec_ctx && codec_ctx->avc_header) {
+                    u_char  hdr_buf[2048];
+                    size_t  hdr_len = ngx_rtmp_webrtc_flatten_chain(
+                        codec_ctx->avc_header, hdr_buf, sizeof(hdr_buf));
+                    if (hdr_len > 0 &&
+                        ngx_webrtc_h265_parse_hvcc(hdr_buf, hdr_len,
+                                                   &wctx->h265_cfg) == NGX_OK)
+                    {
+                        wctx->h265_cfg_ok = 1;
+                    }
+                }
+
+                bc.video_codec = NGX_WEBRTC_VIDEO_H265;
+                if (pkt_type == NGX_RTMP_EX_PKT_CODED_FRAMES && body_len >= 8) {
+                    int32_t  cts = ((int32_t) body[5] << 16) |
+                                   ((int32_t) body[6] << 8)  |
+                                    (int32_t) body[7];
+                    if (cts != 0) {
+                        wctx->bframe_count++;
+                        if (!wctx->bframe_warned &&
+                            wacf->bframe_mode == NGX_WEBRTC_BFRAME_WARN)
+                        {
+                            wctx->bframe_warned = 1;
+                            ngx_log_error(NGX_LOG_WARN, pub_s->connection->log, 0,
+                                "webrtc: H.265 stream '%s' contains B-frames (CTS!=0)",
+                                stream->name);
+                        }
+                        if (wacf->bframe_mode == NGX_WEBRTC_BFRAME_DROP && !bc.is_key) {
+                            return 0;
+                        }
+                    }
+                }
+
+                (void) ngx_webrtc_h265_packetize_flv(body, body_len, h->timestamp,
+                    wctx->h265_cfg_ok ? &wctx->h265_cfg : NULL, &is_bframe,
+                    ngx_rtmp_webrtc_bcast_video_cb, &bc);
+                return bc.peers ? nwebrtc : 0;
+
+            } else if (fourcc == NGX_RTMP_FOURCC_AV1) {
+                if (pkt_type == NGX_RTMP_EX_PKT_SEQ_START) {
+                    if (ngx_webrtc_av1_parse_av1c(body, body_len,
+                                                  &wctx->av1_cfg) == NGX_OK)
+                    {
+                        wctx->av1_cfg_ok = 1;
+                    }
+                    return 0;
+                }
+                if (!wctx->av1_cfg_ok && codec_ctx && codec_ctx->avc_header) {
+                    u_char  hdr_buf[2048];
+                    size_t  hdr_len = ngx_rtmp_webrtc_flatten_chain(
+                        codec_ctx->avc_header, hdr_buf, sizeof(hdr_buf));
+                    if (hdr_len > 0 &&
+                        ngx_webrtc_av1_parse_av1c(hdr_buf, hdr_len,
+                                                  &wctx->av1_cfg) == NGX_OK)
+                    {
+                        wctx->av1_cfg_ok = 1;
+                    }
+                }
+
+                bc.video_codec = NGX_WEBRTC_VIDEO_AV1;
+                (void) ngx_webrtc_av1_packetize_flv(body, body_len, h->timestamp,
+                    wctx->av1_cfg_ok ? &wctx->av1_cfg : NULL, &is_bframe,
+                    ngx_rtmp_webrtc_bcast_video_cb, &bc);
+                return bc.peers ? nwebrtc : 0;
+            }
+
+            return 0;
+        }
+
         if ((body[0] & 0x0f) != NGX_RTMP_VIDEO_H264) {
             return 0;
         }
+
+        bc.video_codec = NGX_WEBRTC_VIDEO_H264;
 
         if (body[1] == 0) {
             if (ngx_webrtc_h264_parse_avcc(body, body_len, &wctx->h264_cfg)
@@ -1582,9 +2084,17 @@ ngx_rtmp_webrtc_send_pli_to_pub(ngx_webrtc_session_t *pub_ws)
         return;
     }
 
+    /* Coalesce viewer PLI storms to at most 1 PLI per 500ms per publisher */
+    if (pub_ws->last_pli_sent_msec != 0 &&
+        ngx_current_msec - pub_ws->last_pli_sent_msec < NGX_WEBRTC_PLI_COALESCE_MS)
+    {
+        return;
+    }
+
     len = ngx_webrtc_rtcp_build_compound_pli(rtcp, pub_ws->video_ssrc_local,
                                              pub_ws->video_ssrc_remote);
     if (ngx_webrtc_srtp_protect_rtcp(&pub_ws->srtp_out, rtcp, &len) == NGX_OK) {
+        pub_ws->last_pli_sent_msec = ngx_current_msec;
         pub_ws->pli_count++;
         (void) ngx_rtmp_webrtc_udp_send(pub_ws, rtcp, len);
     }
@@ -1666,10 +2176,8 @@ ngx_rtmp_webrtc_handle_stun(const u_char *buf, size_t len,
         return;
     }
 
-    /* Lock/update peer remote address (handles NAT rebinding cleanly) */
-    ngx_memcpy(&ws->peer_addr, peer, peer_len);
-    ws->peer_addrlen = peer_len;
-    ws->peer_addr_set = 1;
+    /* Lock/update peer remote address in O(1) peer hash table (handles NAT rebinding) */
+    ngx_rtmp_webrtc_update_peer_addr(ws, peer, peer_len);
     ws->last_rx_msec = ngx_current_msec;
 
     if (!ws->ice_connected) {
@@ -1719,19 +2227,27 @@ ngx_rtmp_webrtc_handle_dtls(ngx_webrtc_session_t *ws,
             return;
         }
 
-        /* Lazily allocate media buffers only after DTLS+SRTP succeeds */
+        /* Lazily allocate publisher depacketizer only after DTLS+SRTP succeeds */
         if (ws->is_publisher) {
-            if (ws->h264_depack.au_buf == NULL &&
-                ngx_webrtc_h264_depack_init(&ws->h264_depack, ws->pool)
-                != NGX_OK)
-            {
-                ngx_rtmp_finalize_session(ws->s);
-                return;
-            }
-        } else if (ngx_webrtc_worker.nack) {
-            if (ws->nack_buf.slots == NULL &&
-                ngx_webrtc_nack_buf_init(&ws->nack_buf, ws->pool,
-                    ngx_webrtc_worker.nack_buffer_size) != NGX_OK)
+            if (ws->video_codec == NGX_WEBRTC_VIDEO_H265) {
+                if (ws->depack.h265.au_buf == NULL &&
+                    ngx_webrtc_h265_depack_init(&ws->depack.h265, ws->pool)
+                    != NGX_OK)
+                {
+                    ngx_rtmp_finalize_session(ws->s);
+                    return;
+                }
+            } else if (ws->video_codec == NGX_WEBRTC_VIDEO_AV1) {
+                if (ws->depack.av1.tu_buf == NULL &&
+                    ngx_webrtc_av1_depack_init(&ws->depack.av1, ws->pool)
+                    != NGX_OK)
+                {
+                    ngx_rtmp_finalize_session(ws->s);
+                    return;
+                }
+            } else if (ws->depack.h264.au_buf == NULL &&
+                       ngx_webrtc_h264_depack_init(&ws->depack.h264, ws->pool)
+                       != NGX_OK)
             {
                 ngx_rtmp_finalize_session(ws->s);
                 return;
@@ -1778,23 +2294,46 @@ ngx_rtmp_webrtc_handle_rtcp(ngx_webrtc_session_t *ws, u_char *buf, size_t len)
     ws->last_rx_msec = ngx_current_msec;
 
     if (!ws->is_publisher) {
-        /* Handle viewer NACKs */
-        if (ngx_webrtc_worker.nack) {
-            n = ngx_webrtc_rtcp_parse_nack(buf, len, seqs, 64);
-            for (i = 0; i < n; i++) {
-                ngx_webrtc_nack_slot_t  *slot;
+        /* Handle viewer NACKs from shared per-publisher NACK ring buffer */
+        if (ngx_webrtc_worker.nack && ws->video_seq_synced) {
+            ngx_rtmp_live_ctx_t    *lctx = ngx_rtmp_get_module_ctx(
+                ws->s, ngx_rtmp_live_module);
+            ngx_rtmp_webrtc_ctx_t  *pub_wctx = NULL;
 
-                slot = ngx_webrtc_nack_buf_get(&ws->nack_buf, seqs[i]);
-                if (slot) {
-                    u_char  re_pkt[NGX_WEBRTC_RTP_MAX_PACKET + 32];
-                    size_t  re_len = slot->len;
+            if (lctx && lctx->stream && lctx->stream->pub_ctx &&
+                lctx->stream->pub_ctx->session)
+            {
+                pub_wctx = ngx_rtmp_get_module_ctx(
+                    lctx->stream->pub_ctx->session, ngx_rtmp_webrtc_module);
+            }
 
-                    ngx_memcpy(re_pkt, slot->data, re_len);
-                    if (ngx_webrtc_srtp_protect(&ws->srtp_out, re_pkt, &re_len)
-                        == NGX_OK)
-                    {
-                        ws->nack_count++;
-                        (void) ngx_rtmp_webrtc_udp_send(ws, re_pkt, re_len);
+            if (pub_wctx && pub_wctx->nack_buf.slots != NULL) {
+                n = ngx_webrtc_rtcp_parse_nack(buf, len, seqs, 64);
+                for (i = 0; i < n; i++) {
+                    uint16_t                 pub_seq = (uint16_t) (seqs[i] - ws->video_seq_offset);
+                    ngx_webrtc_nack_slot_t  *slot;
+
+                    slot = ngx_webrtc_nack_buf_get(&pub_wctx->nack_buf, pub_seq);
+                    if (slot && slot->len >= NGX_WEBRTC_RTP_HEADER_SIZE) {
+                        u_char  re_pkt[NGX_WEBRTC_RTP_MAX_PACKET + 32];
+                        size_t  re_len = slot->len;
+
+                        ngx_memcpy(re_pkt, slot->data, re_len);
+                        /* Patch 12-byte RTP header for this viewer's PT, Seq, SSRC */
+                        re_pkt[1] = (uint8_t) ((re_pkt[1] & 0x80) | (ws->video_pt & 0x7f));
+                        re_pkt[2] = (u_char) (seqs[i] >> 8);
+                        re_pkt[3] = (u_char) (seqs[i] & 0xff);
+                        re_pkt[8]  = (u_char) (ws->video_ssrc_local >> 24);
+                        re_pkt[9]  = (u_char) (ws->video_ssrc_local >> 16);
+                        re_pkt[10] = (u_char) (ws->video_ssrc_local >> 8);
+                        re_pkt[11] = (u_char) (ws->video_ssrc_local & 0xff);
+
+                        if (ngx_webrtc_srtp_protect(&ws->srtp_out, re_pkt, &re_len)
+                            == NGX_OK)
+                        {
+                            ws->nack_count++;
+                            (void) ngx_rtmp_webrtc_udp_send(ws, re_pkt, re_len);
+                        }
                     }
                 }
             }
@@ -1832,8 +2371,13 @@ ngx_rtmp_webrtc_handle_rtp(ngx_webrtc_session_t *ws, u_char *buf, size_t len)
 
     if (ws->has_video && pkt.pt == ws->video_pt) {
         if (ws->video_ssrc_remote == 0) {
+            ngx_flag_t  emitted = (ws->video_codec == NGX_WEBRTC_VIDEO_H265)
+                ? ws->depack.h265.cfg_emitted
+                : (ws->video_codec == NGX_WEBRTC_VIDEO_AV1)
+                    ? ws->depack.av1.cfg_emitted
+                    : ws->depack.h264.cfg_emitted;
             ws->video_ssrc_remote = pkt.ssrc;
-            if (!ws->h264_depack.cfg_emitted) {
+            if (!emitted) {
                 ngx_rtmp_webrtc_send_pli_to_pub(ws);
             }
         }
@@ -1842,8 +2386,16 @@ ngx_rtmp_webrtc_handle_rtp(ngx_webrtc_session_t *ws, u_char *buf, size_t len)
         ngx_rtmp_webrtc_fastpath_forward(ws, 1, &pkt);
 
         /* 2. Bridge to RTMP/FLV/HLS/DASH/Record/Relay bus */
-        (void) ngx_webrtc_h264_depack_rtp(&ws->h264_depack, &pkt,
-            ngx_rtmp_webrtc_flv_avc_cb, ws);
+        if (ws->video_codec == NGX_WEBRTC_VIDEO_H265) {
+            (void) ngx_webrtc_h265_depack_rtp(&ws->depack.h265, &pkt,
+                ngx_rtmp_webrtc_flv_avc_cb, ws);
+        } else if (ws->video_codec == NGX_WEBRTC_VIDEO_AV1) {
+            (void) ngx_webrtc_av1_depack_rtp(&ws->depack.av1, &pkt,
+                ngx_rtmp_webrtc_flv_avc_cb, ws);
+        } else {
+            (void) ngx_webrtc_h264_depack_rtp(&ws->depack.h264, &pkt,
+                ngx_rtmp_webrtc_flv_avc_cb, ws);
+        }
 
     } else if (ws->has_audio && pkt.pt == ws->audio_pt) {
         if (ws->audio_ssrc_remote == 0) {
@@ -1883,51 +2435,103 @@ ngx_rtmp_webrtc_handle_rtp(ngx_webrtc_session_t *ws, u_char *buf, size_t len)
 
 
 static void
+ngx_rtmp_webrtc_dispatch_udp_pkt(u_char *buf, size_t n,
+    const struct sockaddr *peer, socklen_t peer_len)
+{
+    ngx_webrtc_session_t  *ws;
+
+    if (n == 0) {
+        return;
+    }
+
+    /* RFC 7983 Packet Demultiplexing */
+    if (buf[0] < 20) {
+        /* STUN */
+        ngx_rtmp_webrtc_handle_stun(buf, n, peer, peer_len);
+
+    } else if (buf[0] >= 20 && buf[0] <= 63) {
+        /* DTLS */
+        ws = ngx_rtmp_webrtc_find_by_peer(peer);
+        if (ws) {
+            ngx_rtmp_webrtc_handle_dtls(ws, buf, n);
+        }
+
+    } else if (buf[0] >= 128 && buf[0] <= 191) {
+        /* RTP / RTCP */
+        ws = ngx_rtmp_webrtc_find_by_peer(peer);
+        if (ws) {
+            if (ngx_webrtc_rtcp_is_rtcp(buf, n)) {
+                ngx_rtmp_webrtc_handle_rtcp(ws, buf, n);
+            } else {
+                ngx_rtmp_webrtc_handle_rtp(ws, buf, n);
+            }
+        }
+    }
+}
+
+
+static void
 ngx_rtmp_webrtc_udp_recv(ngx_event_t *rev)
 {
+    ngx_uint_t  processed = 0;
+
+#if defined(__linux__) && defined(MSG_DONTWAIT)
+    static u_char                   bufs[NGX_WEBRTC_UDP_BATCH][2048];
+    static struct sockaddr_storage  peers[NGX_WEBRTC_UDP_BATCH];
+    static struct iovec             iovs[NGX_WEBRTC_UDP_BATCH];
+    static struct mmsghdr           msgs[NGX_WEBRTC_UDP_BATCH];
+    int                             nmsgs, i;
+
+    while (processed < NGX_WEBRTC_UDP_RECV_BUDGET) {
+        for (i = 0; i < NGX_WEBRTC_UDP_BATCH; i++) {
+            ngx_memzero(&msgs[i], sizeof(msgs[i]));
+            iovs[i].iov_base = bufs[i];
+            iovs[i].iov_len = sizeof(bufs[i]);
+            msgs[i].msg_hdr.msg_name = &peers[i];
+            msgs[i].msg_hdr.msg_namelen = sizeof(peers[i]);
+            msgs[i].msg_hdr.msg_iov = &iovs[i];
+            msgs[i].msg_hdr.msg_iovlen = 1;
+        }
+
+        nmsgs = recvmmsg(ngx_webrtc_worker.udp_fd, msgs,
+                         NGX_WEBRTC_UDP_BATCH, MSG_DONTWAIT, NULL);
+        if (nmsgs <= 0) {
+            break;
+        }
+
+        for (i = 0; i < nmsgs; i++) {
+            ngx_rtmp_webrtc_dispatch_udp_pkt(bufs[i], (size_t) msgs[i].msg_len,
+                (struct sockaddr *) &peers[i], msgs[i].msg_hdr.msg_namelen);
+        }
+
+        processed += (ngx_uint_t) nmsgs;
+        if (nmsgs < NGX_WEBRTC_UDP_BATCH) {
+            break;
+        }
+    }
+#else
     u_char                   buf[2048];
     struct sockaddr_storage  peer;
     socklen_t                peer_len;
     ssize_t                  n;
-    ngx_webrtc_session_t    *ws;
 
-    for ( ;; ) {
+    while (processed < NGX_WEBRTC_UDP_RECV_BUDGET) {
         peer_len = sizeof(peer);
         n = recvfrom(ngx_webrtc_worker.udp_fd, buf, sizeof(buf), 0,
                      (struct sockaddr *) &peer, &peer_len);
         if (n <= 0) {
-            if (n < 0 && (ngx_socket_errno == NGX_EAGAIN ||
-                          ngx_socket_errno == NGX_EINTR))
-            {
-                break;
-            }
             break;
         }
 
-        /* RFC 7983 Packet Demultiplexing */
-        if (buf[0] < 20) {
-            /* STUN */
-            ngx_rtmp_webrtc_handle_stun(buf, (size_t) n,
-                (struct sockaddr *) &peer, peer_len);
+        ngx_rtmp_webrtc_dispatch_udp_pkt(buf, (size_t) n,
+            (struct sockaddr *) &peer, peer_len);
+        processed++;
+    }
+#endif
 
-        } else if (buf[0] >= 20 && buf[0] <= 63) {
-            /* DTLS */
-            ws = ngx_rtmp_webrtc_find_by_peer((struct sockaddr *) &peer);
-            if (ws) {
-                ngx_rtmp_webrtc_handle_dtls(ws, buf, (size_t) n);
-            }
-
-        } else if (buf[0] >= 128 && buf[0] <= 191) {
-            /* RTP / RTCP */
-            ws = ngx_rtmp_webrtc_find_by_peer((struct sockaddr *) &peer);
-            if (ws) {
-                if (ngx_webrtc_rtcp_is_rtcp(buf, (size_t) n)) {
-                    ngx_rtmp_webrtc_handle_rtcp(ws, buf, (size_t) n);
-                } else {
-                    ngx_rtmp_webrtc_handle_rtp(ws, buf, (size_t) n);
-                }
-            }
-        }
+    /* Yield to HTTP/RTMP/timers if budget was reached and re-arm for next tick */
+    if (processed >= NGX_WEBRTC_UDP_RECV_BUDGET) {
+        ngx_post_event(rev, &ngx_posted_events);
     }
 }
 
@@ -2011,11 +2615,46 @@ ngx_rtmp_webrtc_play(ngx_rtmp_session_t *s, ngx_rtmp_play_t *v)
     }
 
     {
-        ngx_rtmp_live_ctx_t  *lctx;
+        ngx_rtmp_live_ctx_t      *lctx;
+        ngx_webrtc_video_codec_e  pub_codec = NGX_WEBRTC_VIDEO_NONE;
+
         lctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_live_module);
         if (lctx == NULL || lctx->stream == NULL) {
             ngx_rtmp_webrtc_on_notify_done(s, NGX_ERROR);
             return NGX_ERROR;
+        }
+
+        if (lctx->stream->pub_ctx && lctx->stream->pub_ctx->session) {
+            ngx_rtmp_session_t    *pub_s = lctx->stream->pub_ctx->session;
+            ngx_webrtc_session_t  *pub_ws = ngx_rtmp_webrtc_get_session(pub_s);
+
+            if (pub_ws && pub_ws->has_video) {
+                pub_codec = pub_ws->video_codec;
+            } else {
+                ngx_rtmp_codec_ctx_t  *cctx = ngx_rtmp_get_module_ctx(
+                    pub_s, ngx_rtmp_codec_module);
+                if (cctx) {
+                    pub_codec = ngx_rtmp_webrtc_codec_from_rtmp(
+                        cctx->video_codec_id);
+                }
+            }
+        }
+
+        if (pub_codec != NGX_WEBRTC_VIDEO_NONE && ws->has_video &&
+            ws->video_codec != pub_codec)
+        {
+            if (ngx_webrtc_sdp_select_video_codec(&ws->offer, pub_codec)
+                != NGX_OK)
+            {
+                ngx_log_error(NGX_LOG_WARN, s->connection->log, 0,
+                    "webrtc: WHEP offer does not support active publisher "
+                    "video codec (%ui)", (ngx_uint_t) pub_codec);
+                ws->codec_mismatch = 1;
+                ngx_rtmp_webrtc_on_notify_done(s, NGX_ERROR);
+                return NGX_ERROR;
+            }
+            ws->video_codec = pub_codec;
+            ws->video_pt = (uint8_t) ws->offer.media[ws->offer.video_idx].selected_pt;
         }
     }
 
@@ -2336,6 +2975,7 @@ ngx_rtmp_webrtc_create_session(ngx_http_request_t *r,
         const ngx_webrtc_sdp_media_t *vm = &offer->media[offer->video_idx];
         ws->has_video = 1;
         ws->video_pt = (uint8_t) vm->selected_pt;
+        ws->video_codec = vm->video_codec;
         ws->video_ssrc_remote = vm->remote_ssrc;
         if (vm->fingerprint[0] != '\0') {
             expected_fp = vm->fingerprint;
@@ -2377,21 +3017,10 @@ ngx_rtmp_webrtc_create_session(ngx_http_request_t *r,
     wctx->ws = ws;
     ngx_rtmp_set_ctx(s, wctx, ngx_rtmp_webrtc_module);
 
-    /* Register in worker session list */
-    ws->next = ngx_webrtc_worker.sessions;
-    ws->prev = &ngx_webrtc_worker.sessions;
-    if (ngx_webrtc_worker.sessions) {
-        ngx_webrtc_worker.sessions->prev = &ws->next;
-    }
-    ngx_webrtc_worker.sessions = ws;
-    ngx_webrtc_worker.session_count++;
+    /* Register in worker session list & O(1) hash tables */
+    ngx_rtmp_webrtc_link_session(ws);
 
-    /* Start idle timeout & DTLS retransmit timers */
-    ws->timeout_evt.data = ws;
-    ws->timeout_evt.log = log;
-    ws->timeout_evt.handler = ngx_rtmp_webrtc_timeout_handler;
-    ngx_add_timer(&ws->timeout_evt, 3000);
-
+    /* Start DTLS retransmit timer (idle timeouts use single worker sweep timer) */
     ws->dtls_evt.data = ws;
     ws->dtls_evt.log = log;
     ws->dtls_evt.handler = ngx_rtmp_webrtc_dtls_timer_handler;
@@ -2407,9 +3036,6 @@ ngx_rtmp_webrtc_create_session(ngx_http_request_t *r,
 
 failed_linked:
     ngx_rtmp_webrtc_unlink_session(ws);
-    if (ws->timeout_evt.timer_set) {
-        ngx_del_timer(&ws->timeout_evt);
-    }
     if (ws->dtls_evt.timer_set) {
         ngx_del_timer(&ws->dtls_evt);
     }

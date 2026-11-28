@@ -58,9 +58,10 @@
   .kv code { overflow-x: auto; white-space: nowrap; }
   .small { font-size: 0.8rem; color: var(--muted); }
 </style>
-<!-- Optional CDN players for HTTP-FLV & HLS verification -->
-<script src="https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js" integrity="sha384-Z2H/TjKWDNZA/2luGOnjLx9pcva7cK4VSWC+hZn78Kr5uG8YbMpxdz+wWXBMO6N/" crossorigin="anonymous"></script>
+<!-- Optional CDN players for HTTP-FLV (1.8.0 adds Enhanced FLV AV1 + HEVC), HLS, & MPEG-DASH -->
+<script src="https://cdn.jsdelivr.net/npm/mpegts.js@1.8.0/dist/mpegts.min.js" integrity="sha384-lUyV7hLicoTyv6bvfYqrGlhj26lFlaig1x0rD5/ntvHk+jiOX2oUTbNjrVE4cUXQ" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js" integrity="sha384-9v3HcdYrO3D+OPDTjZ40RXocgE4GtXVCd3/mCS62JsM93JXgI1afJVuwjFvsu6ni" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/dashjs@4.7.4/dist/dash.all.min.js" integrity="sha384-fl7i8WZxcPlF9b1503+Gm+izr/2hpilydj0i/DlQTIafROZ1NP4rAWjyl6p3s1ev" crossorigin="anonymous"></script>
 </head>
 <body>
 
@@ -110,6 +111,11 @@
     <code id="hlsUrlDisplay"></code>
     <button class="secondary" onclick="copyEl('hlsUrlDisplay')">Copy</button>
   </div>
+  <div class="kv">
+    <span class="small">DASH Manifest:</span>
+    <code id="dashUrlDisplay"></code>
+    <button class="secondary" onclick="copyEl('dashUrlDisplay')">Copy</button>
+  </div>
   <div class="small" style="margin-top:6px;">
     <strong>OBS Tip:</strong> For <strong>WHIP</strong>, choose <em>Settings → Stream → Service: WHIP</em>, paste the WHIP Server URL above (Bearer Token optional).
     For <strong>RTMP → WebRTC</strong>, set x264 <em>Tune: zerolatency</em> or <em>Max B-frames: 0</em> for smooth ultra-low-latency browser playback.
@@ -126,6 +132,12 @@
         <option value="synthetic">Synthetic Test Pattern + 440Hz Tone (No Webcam Needed)</option>
         <option value="camera">Webcam + Microphone</option>
         <option value="screen">Screen Share</option>
+      </select>
+      <select id="pubCodec" title="Preferred WHIP video codec">
+        <option value="auto">Codec: Auto (H.264 default)</option>
+        <option value="video/H264">Prefer H.264 (AVC)</option>
+        <option value="video/H265">Prefer H.265 (HEVC)</option>
+        <option value="video/AV1">Prefer AV1</option>
       </select>
     </div>
     <div class="row">
@@ -160,16 +172,17 @@
     <div id="flvInfo" class="small"></div>
   </div>
 
-  <!-- HLS Player -->
+  <!-- HLS / MPEG-DASH Player -->
   <div class="card">
-    <h2>5. HLS Playback (Backward-Compatible)</h2>
+    <h2>5. HLS / MPEG-DASH Playback</h2>
     <video id="hlsVideo" autoplay controls playsinline muted></video>
     <div class="row">
-      <button onclick="startHls()">Play HLS</button>
+      <button onclick="startHls()">Play HLS (TS)</button>
+      <button onclick="startDash()">Play DASH (fMP4 / AV1)</button>
       <button class="secondary" onclick="stopHls()">Stop</button>
       <span id="hlsBadge" class="badge">idle</span>
     </div>
-    <div id="hlsInfo" class="small"></div>
+    <div id="hlsInfo" class="small">HLS (MPEG-TS) supports H.264 &amp; H.265; DASH (fMP4) supports H.264, H.265, &amp; AV1.</div>
   </div>
 </div>
 
@@ -227,6 +240,7 @@ function updateUrls() {
   $('whepUrlDisplay').textContent = `${origin}/whep/${app}/${stream}`;
   $('flvUrlDisplay').textContent = `${origin}/flv?port=${port}&app=${app}&stream=${stream}`;
   $('hlsUrlDisplay').textContent = `${origin}/hls/${stream}.m3u8`;
+  $('dashUrlDisplay').textContent = `${origin}/dash/${stream}.mpd`;
 }
 
 ['appSelect', 'customApp', 'streamKey', 'rtmpPort'].forEach(id => {
@@ -311,6 +325,19 @@ async function startWhip() {
 
     whipPc = new RTCPeerConnection({ iceServers: [] });
     whipStream.getTracks().forEach(track => whipPc.addTrack(track, whipStream));
+
+    const prefCodec = $('pubCodec').value;
+    if (prefCodec !== 'auto' && RTCRtpSender.getCapabilities) {
+      const vTrans = whipPc.getTransceivers().find(t => t.sender && t.sender.track && t.sender.track.kind === 'video');
+      const caps = RTCRtpSender.getCapabilities('video');
+      if (vTrans && vTrans.setCodecPreferences && caps && caps.codecs) {
+        const preferred = caps.codecs.filter(c => c.mimeType.toLowerCase() === prefCodec.toLowerCase());
+        const others = caps.codecs.filter(c => c.mimeType.toLowerCase() !== prefCodec.toLowerCase());
+        if (preferred.length > 0) {
+          vTrans.setCodecPreferences([...preferred, ...others]);
+        }
+      }
+    }
 
     whipPc.onconnectionstatechange = () => {
       const st = whipPc.connectionState;
@@ -465,8 +492,9 @@ function stopFlv() {
   setBadge('flvBadge', 'idle', '');
 }
 
-/* ===== HLS Player ===== */
+/* ===== HLS & MPEG-DASH Player ===== */
 let hlsPlayer = null;
+let dashPlayer = null;
 function startHls() {
   stopHls();
   const url = $('hlsUrlDisplay').textContent;
@@ -476,7 +504,13 @@ function startHls() {
     hlsPlayer.loadSource(url);
     hlsPlayer.attachMedia(video);
     hlsPlayer.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
-    setBadge('hlsBadge', 'playing', 'ok');
+    hlsPlayer.on(Hls.Events.ERROR, (ev, data) => {
+      if (data.fatal) {
+        setBadge('hlsBadge', 'hls error', 'err');
+        $('hlsInfo').textContent = `HLS error: ${data.details} (use Play DASH for AV1)`;
+      }
+    });
+    setBadge('hlsBadge', 'hls playing', 'ok');
   } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
     video.src = url;
     video.play().catch(() => {});
@@ -486,9 +520,35 @@ function startHls() {
   }
   $('hlsInfo').textContent = url;
 }
+function startDash() {
+  stopHls();
+  const url = $('dashUrlDisplay').textContent;
+  const video = $('hlsVideo');
+  if (!window.dashjs) {
+    setBadge('hlsBadge', 'dash.js unavailable', 'err');
+    return;
+  }
+  dashPlayer = dashjs.MediaPlayer().create();
+  dashPlayer.updateSettings({
+    streaming: { delay: { liveDelayFragmentCount: 2 }, lowLatencyEnabled: false }
+  });
+  dashPlayer.on(dashjs.MediaPlayer.events.ERROR, e => {
+    setBadge('hlsBadge', 'dash error', 'err');
+    const ve = video.error ? ` [mediaErr ${video.error.code}: ${video.error.message}]` : '';
+    console.error('DASH error:', e, video.error);
+    $('hlsInfo').textContent = `DASH error: ${e.error?.message || e.error}${ve}`;
+  });
+  dashPlayer.initialize(video, url, true);
+  setBadge('hlsBadge', 'dash playing', 'ok');
+  $('hlsInfo').textContent = url;
+}
 function stopHls() {
   if (hlsPlayer) { hlsPlayer.destroy(); hlsPlayer = null; }
-  $('hlsVideo').src = '';
+  if (dashPlayer) { dashPlayer.reset(); dashPlayer = null; }
+  const v = $('hlsVideo');
+  v.removeAttribute('src');
+  v.srcObject = null;
+  v.load();
   setBadge('hlsBadge', 'idle', '');
 }
 

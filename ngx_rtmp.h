@@ -797,11 +797,56 @@ ngx_int_t ngx_rtmp_send_sample_access(ngx_rtmp_session_t *s);
 #define NGX_RTMP_VIDEO_INTER_FRAME          2
 #define NGX_RTMP_VIDEO_DISPOSABLE_FRAME     3
 
+/* Enhanced RTMP / Enhanced FLV (Veovera v1) video header flags & FourCCs */
+#define NGX_RTMP_VIDEO_EX_HEADER_BIT        0x80
+#define NGX_RTMP_EX_PKT_SEQ_START           0
+#define NGX_RTMP_EX_PKT_CODED_FRAMES        1
+#define NGX_RTMP_EX_PKT_SEQ_END             2
+#define NGX_RTMP_EX_PKT_CODED_FRAMES_X      3
+#define NGX_RTMP_EX_PKT_METADATA            4
+#define NGX_RTMP_EX_PKT_MPEG2TS_SEQ_START   5
+
+#define NGX_RTMP_FOURCC(a, b, c, d)                                           \
+    (((uint32_t) (a) << 24) | ((uint32_t) (b) << 16) |                        \
+     ((uint32_t) (c) << 8)  |  (uint32_t) (d))
+
+#define NGX_RTMP_FOURCC_HEVC                NGX_RTMP_FOURCC('h','v','c','1')
+#define NGX_RTMP_FOURCC_AV1                 NGX_RTMP_FOURCC('a','v','0','1')
+
+
+static ngx_inline ngx_int_t
+ngx_rtmp_is_ex_video_header(ngx_chain_t *in)
+{
+    return in && in->buf && (in->buf->last - in->buf->pos >= 5) &&
+           ((in->buf->pos[0] & NGX_RTMP_VIDEO_EX_HEADER_BIT) != 0);
+}
+
+
+static ngx_inline uint32_t
+ngx_rtmp_get_ex_video_fourcc(ngx_chain_t *in)
+{
+    u_char  *p = in->buf->pos;
+    return NGX_RTMP_FOURCC(p[1], p[2], p[3], p[4]);
+}
+
+
+static ngx_inline uint8_t
+ngx_rtmp_get_ex_video_pkt_type(ngx_chain_t *in)
+{
+    return (uint8_t) (in->buf->pos[0] & 0x0f);
+}
+
 
 static ngx_inline ngx_int_t
 ngx_rtmp_get_video_frame_type(ngx_chain_t *in)
 {
-    return (in->buf->pos[0] & 0xf0) >> 4;
+    uint8_t  fmt = in->buf->pos[0];
+
+    if (fmt & NGX_RTMP_VIDEO_EX_HEADER_BIT) {
+        return (fmt & 0x70) >> 4;
+    }
+
+    return (fmt & 0xf0) >> 4;
 }
 
 
@@ -809,6 +854,22 @@ static ngx_inline ngx_int_t
 ngx_rtmp_is_codec_header(ngx_chain_t *in)
 {
     return in->buf->pos + 1 < in->buf->last && in->buf->pos[1] == 0;
+}
+
+
+static ngx_inline ngx_int_t
+ngx_rtmp_is_video_codec_header(ngx_chain_t *in)
+{
+    if (in == NULL || in->buf == NULL || in->buf->pos + 1 >= in->buf->last) {
+        return 0;
+    }
+
+    if (in->buf->pos[0] & NGX_RTMP_VIDEO_EX_HEADER_BIT) {
+        return (in->buf->last - in->buf->pos >= 5) &&
+               ((in->buf->pos[0] & 0x0f) == NGX_RTMP_EX_PKT_SEQ_START);
+    }
+
+    return in->buf->pos[1] == 0;
 }
 
 

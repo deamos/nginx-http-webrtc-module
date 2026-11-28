@@ -279,9 +279,9 @@ ngx_rtmp_dash_write_playlist(ngx_rtmp_session_t *s)
     "        maxHeight=\"%ui\"\n"                                              \
     "        maxFrameRate=\"%.3f\">\n"                                         \
     "      <Representation\n"                                                  \
-    "          id=\"%V_H264\"\n"                                               \
+    "          id=\"%V_%s\"\n"                                                 \
     "          mimeType=\"video/mp4\"\n"                                       \
-    "          codecs=\"avc1.%02uxi%02uxi%02uxi\"\n"                           \
+    "          codecs=\"%s\"\n"                                                \
     "          width=\"%ui\"\n"                                                \
     "          height=\"%ui\"\n"                                               \
     "          frameRate=\"%.3f\"\n"                                           \
@@ -312,7 +312,7 @@ ngx_rtmp_dash_write_playlist(ngx_rtmp_session_t *s)
     "      <AudioChannelConfiguration\n"                                       \
     "          schemeIdUri=\"urn:mpeg:dash:"                                   \
                                 "23003:3:audio_channel_configuration:2011\"\n" \
-    "          value=\"1\"/>\n"                                                \
+    "          value=\"%ui\"/>\n"                                              \
     "      <Representation\n"                                                  \
     "          id=\"%V_AAC\"\n"                                                \
     "          mimeType=\"audio/mp4\"\n"                                       \
@@ -369,18 +369,52 @@ ngx_rtmp_dash_write_playlist(ngx_rtmp_session_t *s)
     sep = (dacf->nested ? "" : "-");
 
     if (ctx->has_video) {
+        u_char       vcodec_str[64];
+        const char  *vcodec_id_str;
+
+        if (codec_ctx->video_codec_id == NGX_RTMP_VIDEO_H265) {
+            vcodec_id_str = "H265";
+            *ngx_snprintf(vcodec_str, sizeof(vcodec_str) - 1,
+                          "hvc1.%ui.6.L%ui.B0",
+                          codec_ctx->avc_profile ? codec_ctx->avc_profile : 1,
+                          codec_ctx->avc_level ? codec_ctx->avc_level : 93) = 0;
+        } else if (codec_ctx->video_codec_id == NGX_RTMP_VIDEO_AV1) {
+            vcodec_id_str = "AV1";
+            *ngx_snprintf(vcodec_str, sizeof(vcodec_str) - 1,
+                          "av01.%ui.%02uiM.08",
+                          codec_ctx->avc_profile,
+                          codec_ctx->avc_level ? codec_ctx->avc_level : 4) = 0;
+        } else {
+            vcodec_id_str = "H264";
+            *ngx_snprintf(vcodec_str, sizeof(vcodec_str) - 1,
+                          "avc1.%02uxi%02uxi%02uxi",
+                          codec_ctx->avc_profile,
+                          codec_ctx->avc_compat,
+                          codec_ctx->avc_level) = 0;
+        }
+
+        ngx_uint_t  vw = (codec_ctx->width > 0 && codec_ctx->width <= 16384)
+            ? codec_ctx->width : 640;
+        ngx_uint_t  vh = (codec_ctx->height > 0 && codec_ctx->height <= 16384)
+            ? codec_ctx->height : 360;
+        double      vfps = (codec_ctx->frame_rate > 0.0 &&
+                            codec_ctx->frame_rate <= 240.0)
+            ? codec_ctx->frame_rate : 30.0;
+        ngx_uint_t  vbw = (codec_ctx->video_data_rate > 0.0 &&
+                           codec_ctx->video_data_rate <= 1000000.0)
+            ? (ngx_uint_t) (codec_ctx->video_data_rate * 1000.0) : 1000000;
+
         p = ngx_slprintf(buffer, last, NGX_RTMP_DASH_MANIFEST_VIDEO,
-                         codec_ctx->width,
-                         codec_ctx->height,
-                         codec_ctx->frame_rate,
+                         vw,
+                         vh,
+                         vfps,
                          &ctx->name,
-                         codec_ctx->avc_profile,
-                         codec_ctx->avc_compat,
-                         codec_ctx->avc_level,
-                         codec_ctx->width,
-                         codec_ctx->height,
-                         codec_ctx->frame_rate,
-                         (ngx_uint_t) (codec_ctx->video_data_rate * 1000),
+                         vcodec_id_str,
+                         vcodec_str,
+                         vw,
+                         vh,
+                         vfps,
+                         vbw,
                          name, sep,
                          name, sep);
 
@@ -396,12 +430,16 @@ ngx_rtmp_dash_write_playlist(ngx_rtmp_session_t *s)
     }
 
     if (ctx->has_audio) {
+        ngx_uint_t  abw = (codec_ctx->audio_data_rate > 0.0 &&
+                           codec_ctx->audio_data_rate <= 100000.0)
+            ? (ngx_uint_t) (codec_ctx->audio_data_rate * 1000.0) : 128000;
         p = ngx_slprintf(buffer, last, NGX_RTMP_DASH_MANIFEST_AUDIO,
+                         codec_ctx->audio_channels ? codec_ctx->audio_channels : 2,
                          &ctx->name,
                          codec_ctx->audio_codec_id == NGX_RTMP_AUDIO_AAC ?
                          (codec_ctx->aac_sbr ? "40.5" : "40.2") : "6b",
-                         codec_ctx->sample_rate,
-                         (ngx_uint_t) (codec_ctx->audio_data_rate * 1000),
+                         codec_ctx->sample_rate ? codec_ctx->sample_rate : 48000,
+                         abw,
                          name, sep,
                          name, sep);
 
@@ -1178,14 +1216,46 @@ ngx_rtmp_dash_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
         return NGX_OK;
     }
 
-    /* Only H264 is supported */
+    /* H264, H265 (HEVC), and AV1 are supported */
 
-    if (codec_ctx->video_codec_id != NGX_RTMP_VIDEO_H264) {
+    if (codec_ctx->video_codec_id != NGX_RTMP_VIDEO_H264 &&
+        codec_ctx->video_codec_id != NGX_RTMP_VIDEO_H265 &&
+        codec_ctx->video_codec_id != NGX_RTMP_VIDEO_AV1)
+    {
         return NGX_OK;
     }
 
     if (in->buf->last - in->buf->pos < 5) {
         return NGX_ERROR;
+    }
+
+    if (in->buf->pos[0] & NGX_RTMP_VIDEO_EX_HEADER_BIT) {
+        ftype = (in->buf->pos[0] & 0x70) >> 4;
+        htype = in->buf->pos[0] & 0x0f;
+
+        if (htype == NGX_RTMP_EX_PKT_CODED_FRAMES &&
+            codec_ctx->video_codec_id == NGX_RTMP_VIDEO_AV1)
+        {
+            delay = 0;
+            in->buf->pos += 5;
+        } else if (htype == NGX_RTMP_EX_PKT_CODED_FRAMES) {
+            if (in->buf->last - in->buf->pos < 8) {
+                return NGX_ERROR;
+            }
+            delay = ((uint32_t) in->buf->pos[5] << 16) |
+                    ((uint32_t) in->buf->pos[6] << 8)  |
+                     (uint32_t) in->buf->pos[7];
+            in->buf->pos += 8;
+        } else if (htype == NGX_RTMP_EX_PKT_CODED_FRAMES_X) {
+            delay = 0;
+            in->buf->pos += 5;
+        } else {
+            return NGX_OK;
+        }
+
+        ctx->has_video = 1;
+        return ngx_rtmp_dash_append(s, in, &ctx->video, ftype == 1,
+                                    h->timestamp, delay);
     }
 
     ftype = (in->buf->pos[0] & 0xf0) >> 4;

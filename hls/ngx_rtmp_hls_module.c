@@ -688,13 +688,92 @@ ngx_rtmp_hls_copy(ngx_rtmp_session_t *s, void *dst, u_char **src, size_t n,
 static ngx_int_t
 ngx_rtmp_hls_append_aud(ngx_rtmp_session_t *s, ngx_buf_t *out)
 {
-    static u_char   aud_nal[] = { 0x00, 0x00, 0x00, 0x01, 0x09, 0xf0 };
+    ngx_rtmp_codec_ctx_t  *codec_ctx;
+    static u_char          aud_nal[] = { 0x00, 0x00, 0x00, 0x01, 0x09, 0xf0 };
+    static u_char          hevc_aud[] = { 0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50 };
+
+    codec_ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_codec_module);
+    if (codec_ctx && codec_ctx->video_codec_id == NGX_RTMP_VIDEO_H265) {
+        if (out->last + sizeof(hevc_aud) > out->end) {
+            return NGX_ERROR;
+        }
+        out->last = ngx_cpymem(out->last, hevc_aud, sizeof(hevc_aud));
+        return NGX_OK;
+    }
 
     if (out->last + sizeof(aud_nal) > out->end) {
         return NGX_ERROR;
     }
 
     out->last = ngx_cpymem(out->last, aud_nal, sizeof(aud_nal));
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_rtmp_hls_append_hevc_vps_sps_pps(ngx_rtmp_session_t *s, ngx_buf_t *out)
+{
+    ngx_rtmp_codec_ctx_t  *codec_ctx;
+    ngx_chain_t           *in;
+    u_char                *p;
+    uint8_t                num_arrays, ai, ntype;
+    uint16_t               num_nalus, ni, rlen, len;
+
+    codec_ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_codec_module);
+    if (codec_ctx == NULL || codec_ctx->avc_header == NULL) {
+        return NGX_ERROR;
+    }
+
+    in = codec_ctx->avc_header;
+    p = in->buf->pos;
+
+    /* Skip 5-byte Enhanced FLV header + 22 bytes of hvcC before numOfArrays */
+    if (ngx_rtmp_hls_copy(s, NULL, &p, 27, &in) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    if (ngx_rtmp_hls_copy(s, &num_arrays, &p, 1, &in) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    ngx_uint_t             emitted = 0;
+
+    for (ai = 0; ai < num_arrays; ai++) {
+        if (ngx_rtmp_hls_copy(s, &ntype, &p, 1, &in) != NGX_OK ||
+            ngx_rtmp_hls_copy(s, &rlen, &p, 2, &in) != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
+        num_nalus = ntohs(rlen);
+
+        for (ni = 0; ni < num_nalus; ni++) {
+            if (++emitted > 32) {
+                return NGX_ERROR;
+            }
+            if (ngx_rtmp_hls_copy(s, &rlen, &p, 2, &in) != NGX_OK) {
+                return NGX_ERROR;
+            }
+            len = ntohs(rlen);
+            if (len < 2) {
+                if (len > 0 && ngx_rtmp_hls_copy(s, NULL, &p, len, &in) != NGX_OK) {
+                    return NGX_ERROR;
+                }
+                continue;
+            }
+            if (out->end - out->last < 4 + (ngx_int_t) len) {
+                return NGX_ERROR;
+            }
+            *out->last++ = 0;
+            *out->last++ = 0;
+            *out->last++ = 0;
+            *out->last++ = 1;
+            if (ngx_rtmp_hls_copy(s, out->last, &p, len, &in) != NGX_OK) {
+                return NGX_ERROR;
+            }
+            out->last += len;
+        }
+    }
 
     return NGX_OK;
 }
@@ -1936,8 +2015,10 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
         return NGX_OK;
     }
 
-    /* Only H264 is supported */
-    if (codec_ctx->video_codec_id != NGX_RTMP_VIDEO_H264) {
+    /* H264 and H265 (HEVC) are supported in MPEG-TS HLS; skip AV1 cleanly */
+    if (codec_ctx->video_codec_id != NGX_RTMP_VIDEO_H264 &&
+        codec_ctx->video_codec_id != NGX_RTMP_VIDEO_H265)
+    {
         return NGX_OK;
     }
 
@@ -1946,32 +2027,53 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
         return NGX_ERROR;
     }
 
-    /* 1: keyframe (IDR)
-     * 2: inter frame
-     * 3: disposable inter frame */
+    if (codec_ctx->video_codec_id == NGX_RTMP_VIDEO_H265) {
+        u_char  fourcc[4];
 
-    ftype = (fmt & 0xf0) >> 4;
+        if (!(fmt & NGX_RTMP_VIDEO_EX_HEADER_BIT)) {
+            return NGX_OK;
+        }
+        ftype = (fmt & 0x70) >> 4;
+        htype = fmt & 0x0f;
+        if (ngx_rtmp_hls_copy(s, fourcc, &p, 4, &in) != NGX_OK) {
+            return NGX_ERROR;
+        }
+        if (ngx_memcmp(fourcc, "hvc1", 4) != 0) {
+            return NGX_OK;
+        }
+        if (htype == NGX_RTMP_EX_PKT_CODED_FRAMES) {
+            if (ngx_rtmp_hls_copy(s, &cts, &p, 3, &in) != NGX_OK) {
+                return NGX_ERROR;
+            }
+            cts = ((cts & 0x00FF0000) >> 16) | ((cts & 0x000000FF) << 16) |
+                  (cts & 0x0000FF00);
+        } else if (htype == NGX_RTMP_EX_PKT_CODED_FRAMES_X) {
+            cts = 0;
+        } else {
+            return NGX_OK;
+        }
+    } else {
+        /* 1: keyframe (IDR), 2: inter frame, 3: disposable inter frame */
+        ftype = (fmt & 0xf0) >> 4;
 
-    /* H264 HDR/PICT */
+        /* H264 HDR/PICT */
+        if (ngx_rtmp_hls_copy(s, &htype, &p, 1, &in) != NGX_OK) {
+            return NGX_ERROR;
+        }
 
-    if (ngx_rtmp_hls_copy(s, &htype, &p, 1, &in) != NGX_OK) {
-        return NGX_ERROR;
+        /* proceed only with PICT */
+        if (htype != 1) {
+            return NGX_OK;
+        }
+
+        /* 3 bytes: decoder delay */
+        if (ngx_rtmp_hls_copy(s, &cts, &p, 3, &in) != NGX_OK) {
+            return NGX_ERROR;
+        }
+
+        cts = ((cts & 0x00FF0000) >> 16) | ((cts & 0x000000FF) << 16) |
+              (cts & 0x0000FF00);
     }
-
-    /* proceed only with PICT */
-
-    if (htype != 1) {
-        return NGX_OK;
-    }
-
-    /* 3 bytes: decoder delay */
-
-    if (ngx_rtmp_hls_copy(s, &cts, &p, 3, &in) != NGX_OK) {
-        return NGX_ERROR;
-    }
-
-    cts = ((cts & 0x00FF0000) >> 16) | ((cts & 0x000000FF) << 16) |
-          (cts & 0x0000FF00);
 
     ngx_memzero(&out, sizeof(out));
 
@@ -2009,51 +2111,81 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
             return NGX_OK;
         }
 
-        nal_type = src_nal_type & 0x1f;
+        if (codec_ctx->video_codec_id == NGX_RTMP_VIDEO_H265) {
+            nal_type = (src_nal_type >> 1) & 0x3f;
 
-        ngx_log_debug2(NGX_LOG_DEBUG_RTMP, s->connection->log, 0,
-                       "hls: h264 NAL type=%ui, len=%uD",
-                       (ngx_uint_t) nal_type, len);
-
-        if (nal_type >= NGX_RTMP_NALU_SPS && nal_type <= NGX_RTMP_NALU_AUD) {
-            if (ngx_rtmp_hls_copy(s, NULL, &p, len - 1, &in) != NGX_OK) {
-                return NGX_ERROR;
+            if (nal_type == 32 || nal_type == 33 || nal_type == 34 ||
+                nal_type == 35)
+            {
+                if (ngx_rtmp_hls_copy(s, NULL, &p, len - 1, &in) != NGX_OK) {
+                    return NGX_ERROR;
+                }
+                continue;
             }
-            continue;
-        }
 
-        if (!aud_sent) {
+            if (!aud_sent) {
+                (void) ngx_rtmp_hls_append_aud(s, &out);
+                aud_sent = 1;
+            }
+
+            if (nal_type >= 16 && nal_type <= 21) {
+                if (!sps_pps_sent) {
+                    if (ngx_rtmp_hls_append_hevc_vps_sps_pps(s, &out) != NGX_OK) {
+                        ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
+                                      "hls: error appending HEVC VPS/SPS/PPS");
+                    }
+                    sps_pps_sent = 1;
+                }
+            } else {
+                sps_pps_sent = 0;
+            }
+        } else {
+            nal_type = src_nal_type & 0x1f;
+
+            ngx_log_debug2(NGX_LOG_DEBUG_RTMP, s->connection->log, 0,
+                           "hls: h264 NAL type=%ui, len=%uD",
+                           (ngx_uint_t) nal_type, len);
+
+            if (nal_type >= NGX_RTMP_NALU_SPS && nal_type <= NGX_RTMP_NALU_AUD) {
+                if (ngx_rtmp_hls_copy(s, NULL, &p, len - 1, &in) != NGX_OK) {
+                    return NGX_ERROR;
+                }
+                continue;
+            }
+
+            if (!aud_sent) {
+                switch (nal_type) {
+                    case NGX_RTMP_NALU_SLICE:
+                    case NGX_RTMP_NALU_IDR:
+                    case NGX_RTMP_NALU_SEI:
+                        if (ngx_rtmp_hls_append_aud(s, &out) != NGX_OK) {
+                            ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
+                                          "hls: error appending AUD NAL");
+                        }
+
+                        /* fall through */
+
+                    case NGX_RTMP_NALU_AUD:
+                        aud_sent = 1;
+                        break;
+                }
+            }
+
             switch (nal_type) {
                 case NGX_RTMP_NALU_SLICE:
+                    sps_pps_sent = 0;
+                    break;
                 case NGX_RTMP_NALU_IDR:
-                case NGX_RTMP_NALU_SEI:
-                    if (ngx_rtmp_hls_append_aud(s, &out) != NGX_OK) {
-                        ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
-                                      "hls: error appending AUD NAL");
+                    if (sps_pps_sent) {
+                        break;
                     }
-
-                    /* fall through */
-
-                case NGX_RTMP_NALU_AUD:
-                    aud_sent = 1;
+                    if (ngx_rtmp_hls_append_sps_pps(s, &out) != NGX_OK) {
+                        ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
+                                      "hls: error appenging SPS/PPS NALs");
+                    }
+                    sps_pps_sent = 1;
                     break;
             }
-        }
-
-        switch (nal_type) {
-            case NGX_RTMP_NALU_SLICE:
-                sps_pps_sent = 0;
-                break;
-            case NGX_RTMP_NALU_IDR:
-                if (sps_pps_sent) {
-                    break;
-                }
-                if (ngx_rtmp_hls_append_sps_pps(s, &out) != NGX_OK) {
-                    ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
-                                  "hls: error appenging SPS/PPS NALs");
-                }
-                sps_pps_sent = 1;
-                break;
         }
 
         /* AnnexB prefix */

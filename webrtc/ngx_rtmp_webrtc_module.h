@@ -19,6 +19,8 @@
 #include "ngx_webrtc_srtp.h"
 #include "ngx_webrtc_rtp.h"
 #include "ngx_webrtc_h264.h"
+#include "ngx_webrtc_h265.h"
+#include "ngx_webrtc_av1.h"
 #include "ngx_webrtc_transcode.h"
 
 #define NGX_WEBRTC_BFRAME_WARN       0
@@ -53,15 +55,31 @@ typedef struct {
     ngx_webrtc_session_t      *ws;          /* non-NULL if publisher is WebRTC */
     ngx_webrtc_h264_config_t   h264_cfg;
     ngx_flag_t                 h264_cfg_ok;
+    ngx_webrtc_h265_config_t   h265_cfg;
+    ngx_flag_t                 h265_cfg_ok;
+    ngx_webrtc_av1_config_t    av1_cfg;
+    ngx_flag_t                 av1_cfg_ok;
     ngx_webrtc_aac_to_opus_t  *aac_to_opus;
     ngx_flag_t                 aac_init_tried;
     uint64_t                   bframe_count;
     ngx_flag_t                 bframe_warned;
+    /* Shared per-publisher NACK ring buffer (1 per stream instead of 1 per viewer) */
+    ngx_webrtc_nack_buf_t      nack_buf;
+    ngx_flag_t                 nack_init_tried;
+    uint16_t                   video_pub_seq;
 } ngx_rtmp_webrtc_ctx_t;
 
 struct ngx_webrtc_session_s {
     ngx_webrtc_session_t      *next;
     ngx_webrtc_session_t     **prev;
+
+    /* O(1) intrusive hash table chains */
+    ngx_webrtc_session_t      *id_next;
+    ngx_webrtc_session_t     **id_prev;
+    ngx_webrtc_session_t      *ufrag_next;
+    ngx_webrtc_session_t     **ufrag_prev;
+    ngx_webrtc_session_t      *peer_next;
+    ngx_webrtc_session_t     **peer_prev;
 
     ngx_pool_t                *pool;
     ngx_connection_t          *dummy_conn;
@@ -75,6 +93,7 @@ struct ngx_webrtc_session_s {
     ngx_str_t                  http_cors_origin;
     ngx_flag_t                 http_replied;
     ngx_flag_t                 closing;
+    ngx_flag_t                 codec_mismatch;
 
     ngx_flag_t                 has_auth;
     u_char                     auth_hash[32];
@@ -108,6 +127,7 @@ struct ngx_webrtc_session_s {
     /* Negotiated media tracks */
     ngx_flag_t                 has_video;
     uint8_t                    video_pt;
+    ngx_webrtc_video_codec_e   video_codec;
     uint32_t                   video_ssrc_local;
     uint32_t                   video_ssrc_remote;
     uint16_t                   video_seq;
@@ -119,8 +139,12 @@ struct ngx_webrtc_session_s {
     uint32_t                   audio_ssrc_remote;
     uint16_t                   audio_seq;
 
-    /* WHIP ingest state */
-    ngx_webrtc_h264_depacketizer_t  h264_depack;
+    /* WHIP ingest state (union saves 2x depacketizer struct overhead) */
+    union {
+        ngx_webrtc_h264_depacketizer_t  h264;
+        ngx_webrtc_h265_depacketizer_t  h265;
+        ngx_webrtc_av1_depacketizer_t   av1;
+    } depack;
     ngx_webrtc_opus_to_aac_t       *opus_to_aac;
     ngx_flag_t                      opus_to_aac_tried;
     ngx_flag_t                      meta_sent;
@@ -128,14 +152,15 @@ struct ngx_webrtc_session_s {
     ngx_flag_t                      wait_key;
     ngx_uint_t                      bframe_mode;
 
-    /* WHEP egress NACK buffer */
-    ngx_webrtc_nack_buf_t           nack_buf;
+    /* WHEP egress shared-NACK sequence mapping */
+    uint16_t                        video_seq_offset;
+    ngx_flag_t                      video_seq_synced;
 
-    /* Timers & telemetry */
-    ngx_event_t                timeout_evt;
+    /* Timers & telemetry (idle timeouts handled by single worker sweep timer) */
     ngx_event_t                dtls_evt;
     ngx_event_t                pli_evt;
     ngx_msec_t                 keyframe_interval;
+    ngx_msec_t                 last_pli_sent_msec;
     ngx_msec_t                 created_msec;
     ngx_msec_t                 last_rx_msec;
 

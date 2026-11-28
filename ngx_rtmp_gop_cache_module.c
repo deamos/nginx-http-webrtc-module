@@ -685,8 +685,8 @@ ngx_rtmp_gop_cache_send(ngx_rtmp_session_t *s)
                     mandatory = 1;
                 }
             } else {
-                if (codec_ctx->video_codec_id == NGX_RTMP_VIDEO_H264 &&
-                    ngx_rtmp_is_codec_header(gf->frame))
+                if (ngx_rtmp_video_has_seq_header(codec_ctx->video_codec_id) &&
+                    ngx_rtmp_is_video_codec_header(gf->frame))
                 {
                     mandatory = 1;
                 }

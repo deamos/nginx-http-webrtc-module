@@ -483,6 +483,16 @@ ngx_http_webrtc_finish_request(ngx_webrtc_session_t *ws, ngx_int_t rc)
     }
 
     if (rc != NGX_OK) {
+        if (ws->codec_mismatch) {
+            hrc = ngx_http_webrtc_send_simple(r, 406,
+                ws->http_cors, &ws->http_cors_origin, "text/plain",
+                (const u_char *) "WebRTC viewer SDP does not support active "
+                                 "stream video codec\n",
+                sizeof("WebRTC viewer SDP does not support active "
+                       "stream video codec\n") - 1);
+            ngx_http_finalize_request(r, hrc);
+            return;
+        }
         hrc = ngx_http_webrtc_send_simple(r, NGX_HTTP_FORBIDDEN,
             ws->http_cors, &ws->http_cors_origin, "text/plain",
             (const u_char *) "WebRTC session rejected\n",

@@ -76,6 +76,11 @@ static u_char ngx_rtmp_mpegts_h264_header[] = {
 };
 
 
+static u_char ngx_rtmp_mpegts_h265_header[] = {
+    0x24, 0xe1, 0x00, 0xf0, 0x00
+};
+
+
 static u_char ngx_rtmp_mpegts_aac_header[] = {
     0x0f, 0xe1, 0x01, 0xf0, 0x00
 };
@@ -199,8 +204,13 @@ ngx_rtmp_mpegts_write_header(ngx_rtmp_mpegts_file_t *file,
 
     if (codec_ctx->video_codec_id) {
         /* video info */
-        ngx_memcpy(buf + NGX_RTMP_MPEGTS_PMT_LOOP_OFFSET + stream_bytes,
-                   ngx_rtmp_mpegts_h264_header, NGX_RTMP_MPEGTS_STREAM_BYTES);
+        if (codec_ctx->video_codec_id == NGX_RTMP_VIDEO_H265) {
+            ngx_memcpy(buf + NGX_RTMP_MPEGTS_PMT_LOOP_OFFSET + stream_bytes,
+                       ngx_rtmp_mpegts_h265_header, NGX_RTMP_MPEGTS_STREAM_BYTES);
+        } else {
+            ngx_memcpy(buf + NGX_RTMP_MPEGTS_PMT_LOOP_OFFSET + stream_bytes,
+                       ngx_rtmp_mpegts_h264_header, NGX_RTMP_MPEGTS_STREAM_BYTES);
+        }
 
         stream_bytes += NGX_RTMP_MPEGTS_STREAM_BYTES;
     }

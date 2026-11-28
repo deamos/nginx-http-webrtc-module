@@ -136,9 +136,11 @@ def build_stun_binding_request(server_ufrag, client_ufrag, server_pwd):
 def write_test_conf(work_dir, load_module_line, rtmp_port, http_port, udp_port, auth_port):
     rec_dir = os.path.join(work_dir, "rec")
     hls_dir = os.path.join(work_dir, "hls")
+    dash_dir = os.path.join(work_dir, "dash")
     os.makedirs(rec_dir, exist_ok=True)
     os.makedirs(os.path.join(rec_dir, "secondary"), exist_ok=True)
     os.makedirs(hls_dir, exist_ok=True)
+    os.makedirs(dash_dir, exist_ok=True)
     os.makedirs(os.path.join(work_dir, "logs"), exist_ok=True)
 
     conf = f"""
@@ -172,6 +174,10 @@ rtmp {{
             hls_path {hls_dir};
             hls_fragment 1s;
             hls_playlist_length 6s;
+            dash on;
+            dash_path {dash_dir};
+            dash_fragment 1s;
+            dash_playlist_length 6s;
         }}
 
         application secondary {{
@@ -221,6 +227,9 @@ http {{
         location /hls {{
             alias {hls_dir};
         }}
+        location /dash {{
+            alias {dash_dir};
+        }}
         location /stat {{
             rtmp_stat all;
             rtmp_stat_format json;
@@ -238,7 +247,7 @@ http {{
     conf_path = os.path.join(work_dir, "nginx.conf")
     with open(conf_path, "w") as f:
         f.write(conf)
-    return conf_path, rec_dir, hls_dir
+    return conf_path, rec_dir, hls_dir, dash_dir
 
 
 def run_suite_for_binary(label, ngx_bin, load_module_line, base_port):
@@ -253,7 +262,7 @@ def run_suite_for_binary(label, ngx_bin, load_module_line, base_port):
     auth_thread.start()
 
     work_dir = tempfile.mkdtemp(prefix=f"ngx_webrtc_{label.lower()}_")
-    conf_path, rec_dir, hls_dir = write_test_conf(
+    conf_path, rec_dir, hls_dir, dash_dir = write_test_conf(
         work_dir, load_module_line, rtmp_port, http_port, udp_port, auth_port
     )
 
@@ -383,6 +392,56 @@ def run_suite_for_binary(label, ngx_bin, load_module_line, base_port):
         assert st_ok_del == 200, f"Expected 200 for authorized DELETE, got {st_ok_del}"
         print("  [PASS] Security checks (SDP sha-256 fingerprint, token sanitization, Bearer DELETE protection)")
 
+        # 4c. Multi-codec H.265 & AV1 WHIP/WHEP SDP negotiation + 406 mismatch check
+        h265_offer = SAMPLE_OFFER_SDP.replace("H264/90000", "H265/90000").replace(
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+            "profile-id=1;level-id=93;tier-flag=0"
+        )
+        st_h265, hdrs_h265, ans_h265 = http_req(
+            "POST", f"{base_url}/whip/live/hevc_demo",
+            body=h265_offer, headers={"Content-Type": "application/sdp"}
+        )
+        assert st_h265 == 201 and "H265/90000" in ans_h265, f"H.265 WHIP failed: {st_h265} {ans_h265}"
+        h265_loc = {k.lower(): v for k, v in hdrs_h265.items()}["location"]
+
+        # H.264-only WHEP viewer trying to watch H.265 stream -> 406 Not Acceptable
+        st_mis, _, _ = http_req(
+            "POST", f"{base_url}/whep/live/hevc_demo",
+            body=SAMPLE_OFFER_SDP.replace("sendonly", "recvonly"),
+            headers={"Content-Type": "application/sdp"}
+        )
+        assert st_mis == 406, f"Expected 406 codec mismatch for H264 viewer on H265 stream, got {st_mis}"
+
+        # H.265-capable WHEP viewer -> 201 with H265/90000
+        st_w265, hdrs_w265, ans_w265 = http_req(
+            "POST", f"{base_url}/whep/live/hevc_demo",
+            body=h265_offer.replace("sendonly", "recvonly"),
+            headers={"Content-Type": "application/sdp"}
+        )
+        assert st_w265 == 201 and "H265/90000" in ans_w265, f"H.265 WHEP failed: {st_w265}"
+        http_req("DELETE", f"{base_url}{ {k.lower(): v for k, v in hdrs_w265.items()}['location'] }")
+        http_req("DELETE", f"{base_url}{h265_loc}")
+
+        av1_offer = SAMPLE_OFFER_SDP.replace("H264/90000", "AV1/90000").replace(
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+            "profile=0;level-idx=5;tier=0"
+        )
+        st_av1, hdrs_av1, ans_av1 = http_req(
+            "POST", f"{base_url}/whip/live/av1_demo",
+            body=av1_offer, headers={"Content-Type": "application/sdp"}
+        )
+        assert st_av1 == 201 and "AV1/90000" in ans_av1, f"AV1 WHIP failed: {st_av1} {ans_av1}"
+        av1_loc = {k.lower(): v for k, v in hdrs_av1.items()}["location"]
+        st_wav1, hdrs_wav1, ans_wav1 = http_req(
+            "POST", f"{base_url}/whep/live/av1_demo",
+            body=av1_offer.replace("sendonly", "recvonly"),
+            headers={"Content-Type": "application/sdp"}
+        )
+        assert st_wav1 == 201 and "AV1/90000" in ans_wav1, f"AV1 WHEP failed: {st_wav1}"
+        http_req("DELETE", f"{base_url}{ {k.lower(): v for k, v in hdrs_wav1.items()}['location'] }")
+        http_req("DELETE", f"{base_url}{av1_loc}")
+        print("  [PASS] Multi-codec WebRTC SDP negotiation (H.265 & AV1 WHIP/WHEP + 406 mismatch)")
+
         # 5. Auth & Redirecting Matrix (on_publish / on_play)
         # 5a. 403 Deny
         st, _, _ = http_req("POST", f"{base_url}/whip/authapp/deny_me",
@@ -452,6 +511,65 @@ def run_suite_for_binary(label, ngx_bin, load_module_line, base_port):
         print("  [PASS] Backward-compatible HTTP-FLV, HLS (.m3u8), and /stat.xml")
 
         http_req("DELETE", f"{base_url}{whep_loc}")
+
+        # 7. Enhanced RTMP H.265 & AV1 ingest -> DASH fMP4 (ffprobe verified) + HEVC HLS + /stat
+        for codec_tag, enc_args, stream_name, mpd_codec, check_hls in [
+            ("HEVC", ["-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "bframes=0:keyint=25:log-level=error"],
+             "hevc_rtmp", "hvc1.", True),
+            ("AV1", ["-c:v", "libsvtav1", "-preset", "12", "-g", "25"],
+             "av1_rtmp", "av01.", False),
+        ]:
+            enc_proc = subprocess.Popen(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-re",
+                    "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+                    "-t", "5",
+                    *enc_args, "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "64k",
+                    "-f", "flv", f"rtmp://127.0.0.1:{rtmp_port}/live/{stream_name}"
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+            )
+            try:
+                mpd_body = ""
+                for _ in range(25):
+                    time.sleep(0.3)
+                    st_m, _, mpd_body = http_req("GET", f"{base_url}/dash/{stream_name}.mpd")
+                    if st_m == 200 and mpd_codec in mpd_body:
+                        break
+                assert mpd_codec in mpd_body, f"{codec_tag} DASH MPD missing {mpd_codec}: {mpd_body[:300]}"
+
+                # Verify /stat reports HEVC / AV1
+                _, _, st_json_s = http_req("GET", f"{base_url}/stat")
+                assert f'"codec": "{codec_tag}"' in st_json_s or f'"codec":"{codec_tag}"' in st_json_s, (
+                    f"/stat missing codec {codec_tag}"
+                )
+
+                # Verify init.m4v & init.m4a with ffprobe (including 48000 Hz audio sample rate!)
+                init_v = os.path.join(dash_dir, f"{stream_name}-init.m4v")
+                init_a = os.path.join(dash_dir, f"{stream_name}-init.m4a")
+                pv = subprocess.run(
+                    ["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,width,height",
+                     "-of", "default=noprint_wrappers=1", init_v],
+                    capture_output=True, text=True, check=True
+                ).stdout
+                pa = subprocess.run(
+                    ["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,sample_rate,channels",
+                     "-of", "default=noprint_wrappers=1", init_a],
+                    capture_output=True, text=True, check=True
+                ).stdout
+                assert f"codec_name={codec_tag.lower()}" in pv, f"Unexpected init.m4v ffprobe: {pv}"
+                assert "codec_name=aac" in pa and "sample_rate=48000" in pa, f"Unexpected init.m4a ffprobe: {pa}"
+
+                if check_hls:
+                    st_h, _, h_body = http_req("GET", f"{base_url}/hls/{stream_name}.m3u8")
+                    assert st_h == 200 and "#EXTM3U" in h_body, f"HEVC HLS failed: {st_h}"
+            finally:
+                if enc_proc.poll() is None:
+                    enc_proc.terminate()
+                    enc_proc.wait(timeout=5)
+        print("  [PASS] Enhanced RTMP H.265 & AV1 ingest -> DASH fMP4 (ffprobe 48kHz AAC + video) & HEVC HLS")
     finally:
         if ff_proc and ff_proc.poll() is None:
             ff_proc.terminate()

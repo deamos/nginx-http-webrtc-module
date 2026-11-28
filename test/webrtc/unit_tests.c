@@ -16,6 +16,8 @@
 #include "ngx_webrtc_srtp.h"
 #include "ngx_webrtc_rtp.h"
 #include "ngx_webrtc_h264.h"
+#include "ngx_webrtc_h265.h"
+#include "ngx_webrtc_av1.h"
 
 typedef struct {
     u_char  pkts[16][2048];
@@ -82,6 +84,71 @@ test_rtp_emit(void *ctx, const u_char *payload, size_t payload_len,
            == NGX_OK);
     return NGX_OK;
 }
+
+typedef struct {
+    ngx_webrtc_h265_depacketizer_t  *dp265;
+    ngx_webrtc_av1_depacketizer_t   *dpav1;
+    uint16_t                         seq;
+    ngx_uint_t                       rtp_pkts;
+    ngx_uint_t                       flv_seq_hdrs;
+    ngx_uint_t                       flv_frames;
+    size_t                           last_flv_len;
+} ex_roundtrip_ctx_t;
+
+static ngx_int_t
+test_ex_flv_emit(void *ctx, const u_char *flv_body, size_t flv_len,
+    uint32_t dts_ms, ngx_flag_t is_seq_hdr)
+{
+    ex_roundtrip_ctx_t  *rt = ctx;
+
+    assert((flv_body[0] & 0x80) != 0);
+    if (is_seq_hdr) {
+        rt->flv_seq_hdrs++;
+        assert((flv_body[0] & 0x0f) == 0);
+    } else {
+        rt->flv_frames++;
+        assert((flv_body[0] & 0x0f) == 1 || (flv_body[0] & 0x0f) == 3);
+        rt->last_flv_len = flv_len;
+    }
+    return NGX_OK;
+}
+
+static ngx_int_t
+test_h265_rtp_emit(void *ctx, const u_char *payload, size_t payload_len,
+    uint32_t rtp_ts, uint8_t marker)
+{
+    ex_roundtrip_ctx_t    *rt = ctx;
+    u_char                 pkt_buf[NGX_WEBRTC_RTP_MAX_PACKET];
+    size_t                 pkt_len;
+    ngx_webrtc_rtp_pkt_t   parsed;
+
+    rt->rtp_pkts++;
+    pkt_len = ngx_webrtc_rtp_build(pkt_buf, 98, marker, rt->seq++, rtp_ts,
+                                   0x22334455, payload, payload_len);
+    assert(ngx_webrtc_rtp_parse(pkt_buf, pkt_len, &parsed) == NGX_OK);
+    assert(ngx_webrtc_h265_depack_rtp(rt->dp265, &parsed, test_ex_flv_emit, rt)
+           == NGX_OK);
+    return NGX_OK;
+}
+
+static ngx_int_t
+test_av1_rtp_emit(void *ctx, const u_char *payload, size_t payload_len,
+    uint32_t rtp_ts, uint8_t marker)
+{
+    ex_roundtrip_ctx_t    *rt = ctx;
+    u_char                 pkt_buf[NGX_WEBRTC_RTP_MAX_PACKET];
+    size_t                 pkt_len;
+    ngx_webrtc_rtp_pkt_t   parsed;
+
+    rt->rtp_pkts++;
+    pkt_len = ngx_webrtc_rtp_build(pkt_buf, 45, marker, rt->seq++, rtp_ts,
+                                   0x33445566, payload, payload_len);
+    assert(ngx_webrtc_rtp_parse(pkt_buf, pkt_len, &parsed) == NGX_OK);
+    assert(ngx_webrtc_av1_depack_rtp(rt->dpav1, &parsed, test_ex_flv_emit, rt)
+           == NGX_OK);
+    return NGX_OK;
+}
+
 
 int
 main(void)
@@ -280,6 +347,262 @@ main(void)
         ngx_webrtc_dtls_ctx_destroy(&srv_ctx);
         ngx_webrtc_dtls_ctx_destroy(&cli_ctx);
         printf("[PASS] DTLS-SRTP peer SHA-256 fingerprint check (valid accepted, MITM rejected)\n");
+    }
+
+    /* 4. Test H.265 (HEVC) Enhanced FLV <-> RFC 7798 FU round-trip */
+    {
+        u_char  hvcc_flv[5 + 23 + 3 * 5 + 4 + 4 + 4];
+        u_char *p = hvcc_flv;
+        ngx_webrtc_h265_config_t       cfg;
+        ngx_webrtc_h265_depacketizer_t dp;
+        ngx_flag_t                     is_bframe = 0;
+        u_char                         irap_flv[5 + 4 + 3000];
+        size_t                         i;
+
+        /* Enhanced FLV SeqStart + "hvc1" + 23B hvcC + VPS(32), SPS(33), PPS(34) */
+        ngx_memzero(hvcc_flv, sizeof(hvcc_flv));
+        *p++ = 0x90; *p++ = 'h'; *p++ = 'v'; *p++ = 'c'; *p++ = '1';
+        p[0] = 1; p[21] = 0x0f; p[22] = 3; p += 23;
+        *p++ = 0x80 | 32; *p++ = 0; *p++ = 1; *p++ = 0; *p++ = 4;
+        *p++ = (32 << 1); *p++ = 1; *p++ = 0xaa; *p++ = 0xbb;
+        *p++ = 0x80 | 33; *p++ = 0; *p++ = 1; *p++ = 0; *p++ = 4;
+        *p++ = (33 << 1); *p++ = 1; *p++ = 0xcc; *p++ = 0xdd;
+        *p++ = 0x80 | 34; *p++ = 0; *p++ = 1; *p++ = 0; *p++ = 4;
+        *p++ = (34 << 1); *p++ = 1; *p++ = 0xee; *p++ = 0xff;
+
+        assert(ngx_webrtc_h265_parse_hvcc(hvcc_flv, sizeof(hvcc_flv), &cfg) == NGX_OK);
+        assert(cfg.nal_len_size == 4 && cfg.vps_len == 4 && cfg.sps_len == 4 && cfg.pps_len == 4);
+
+        /* Build 3000-byte IDR_W_RADL (type 19) in Enhanced FLV CodedFramesX */
+        irap_flv[0] = 0x93; irap_flv[1] = 'h'; irap_flv[2] = 'v'; irap_flv[3] = 'c'; irap_flv[4] = '1';
+        irap_flv[5] = 0; irap_flv[6] = 0; irap_flv[7] = (3000 >> 8); irap_flv[8] = (3000 & 0xff);
+        irap_flv[9] = (19 << 1); irap_flv[10] = 0x01;
+        for (i = 2; i < 3000; i++) {
+            irap_flv[9 + i] = (u_char) (i & 0xff);
+        }
+
+        assert(ngx_webrtc_h265_depack_init(&dp, pool) == NGX_OK);
+        {
+            ex_roundtrip_ctx_t  rt;
+            ngx_memzero(&rt, sizeof(rt));
+            rt.dp265 = &dp;
+            assert(ngx_webrtc_h265_packetize_flv(irap_flv, sizeof(irap_flv), 2000,
+                                                 &cfg, &is_bframe,
+                                                 test_h265_rtp_emit, &rt) == NGX_OK);
+            assert(!is_bframe);
+            /* 1 VPS + 1 SPS + 1 PPS + 3 FU fragments = 6 RTP packets */
+            assert(rt.rtp_pkts == 6);
+            assert(rt.flv_seq_hdrs == 1);
+            assert(rt.flv_frames == 1);
+            assert(rt.last_flv_len == 5 + (4 + 4) * 3 + (4 + 3000));
+            printf("[PASS] H.265 Enhanced FLV <-> RFC 7798 FU round-trip (%lu RTP pkts -> %zuB FLV AU)\n",
+                   (unsigned long) rt.rtp_pkts, rt.last_flv_len);
+        }
+    }
+
+    /* 5. Test AV1 Enhanced FLV <-> AOM AV1 RTP fragmentation round-trip */
+    {
+        /* Enhanced FLV av01 SeqStart + 4B av1C + Sequence Header OBU (type 1, size=4) */
+        u_char  av1c_flv[] = {
+            0x90, 'a', 'v', '0', '1',
+            0x81, 0x08, 0x0c, 0x00,
+            0x0a, 0x04, 0x10, 0x20, 0x30, 0x40
+        };
+        ngx_webrtc_av1_config_t       cfg;
+        ngx_webrtc_av1_depacketizer_t dp;
+        ngx_flag_t                    is_bframe = 0;
+        u_char                        key_flv[5 + 3 + 2500];
+        ex_roundtrip_ctx_t            rt;
+        size_t                        i;
+
+        assert(ngx_webrtc_av1_parse_av1c(av1c_flv, sizeof(av1c_flv), &cfg) == NGX_OK);
+        assert(cfg.seq_hdr_len == 5); /* 1B OBU hdr (size bit cleared) + 4B payload */
+
+        /* Build 2500-byte OBU_FRAME (type 6, has_size=1 -> 0x32, leb128(2500) = 0xc4 0x13) */
+        key_flv[0] = 0x91; key_flv[1] = 'a'; key_flv[2] = 'v'; key_flv[3] = '0'; key_flv[4] = '1';
+        key_flv[5] = 0x32; /* OBU_FRAME(6) << 3 | has_size(1) << 1 */
+        key_flv[6] = 0xc4; key_flv[7] = 0x13; /* leb128(2500) */
+        for (i = 0; i < 2500; i++) {
+            key_flv[8 + i] = (u_char) (i & 0xff);
+        }
+
+        assert(ngx_webrtc_av1_depack_init(&dp, pool) == NGX_OK);
+        ngx_memzero(&rt, sizeof(rt));
+        rt.dpav1 = &dp;
+        assert(ngx_webrtc_av1_packetize_flv(key_flv, sizeof(key_flv), 3000,
+                                            &cfg, &is_bframe,
+                                            test_av1_rtp_emit, &rt) == NGX_OK);
+        assert(!is_bframe);
+        /* 1 SeqHdr OBU + 3 fragmented OBU_FRAME packets = 4 RTP packets */
+        assert(rt.rtp_pkts == 4);
+        assert(rt.flv_seq_hdrs == 1);
+        assert(rt.flv_frames == 1);
+        /* Reassembled TU: 5B ExHdr + 6B SeqHdr OBU + (1+2+2500)B Frame OBU */
+        assert(rt.last_flv_len == 5 + 6 + 2503);
+        printf("[PASS] AV1 Enhanced FLV <-> AOM RTP OBU round-trip (%lu RTP pkts -> %zuB FLV TU)\n",
+               (unsigned long) rt.rtp_pkts, rt.last_flv_len);
+    }
+
+    /* 6. Security regression tests for H.265 & AV1 malformed inputs */
+    {
+        /* 6a. H.265 nalu_len = 0xffffffff must not wrap pointer or crash */
+        u_char                        bad_h265[] = {
+            0x93, 'h', 'v', 'c', '1',
+            0xff, 0xff, 0xff, 0xff, 0x26, 0x01, 0xaa, 0xbb
+        };
+        ngx_webrtc_h265_depacketizer_t dp265;
+        ngx_webrtc_av1_depacketizer_t  dpav1;
+        ngx_webrtc_rtp_pkt_t           pkt;
+        ex_roundtrip_ctx_t             rt;
+
+        ngx_memzero(&rt, sizeof(rt));
+        assert(ngx_webrtc_h265_packetize_flv(bad_h265, sizeof(bad_h265), 100,
+                                             NULL, NULL,
+                                             test_h265_rtp_emit, &rt) == NGX_OK);
+        assert(rt.rtp_pkts == 0);
+
+        /* 6b. H.265 forbidden FU (S=1,E=1) & nested FU (orig_type=49) & cross-ts reset */
+        assert(ngx_webrtc_h265_depack_init(&dp265, pool) == NGX_OK);
+        {
+            u_char  fu_se[]     = { (49 << 1), 0x01, 0xc0 | 19, 0xaa };
+            u_char  fu_nested[] = { (49 << 1), 0x01, 0x80 | 49, 0xaa };
+            u_char  fu_start[]  = { (49 << 1), 0x01, 0x80 | 19, 0x11, 0x22 };
+            u_char  fu_cont[]   = { (49 << 1), 0x01, 0x40 | 19, 0x33, 0x44 };
+
+            ngx_memzero(&pkt, sizeof(pkt));
+            pkt.ts = 1000;
+            pkt.payload = fu_se; pkt.payload_len = sizeof(fu_se);
+            assert(ngx_webrtc_h265_depack_rtp(&dp265, &pkt, test_ex_flv_emit, &rt) == NGX_OK);
+            assert(!dp265.fu_active);
+
+            pkt.payload = fu_nested; pkt.payload_len = sizeof(fu_nested);
+            assert(ngx_webrtc_h265_depack_rtp(&dp265, &pkt, test_ex_flv_emit, &rt) == NGX_OK);
+            assert(!dp265.fu_active);
+
+            /* Start fragment at ts=1000, then switch to ts=2000 before E=1 -> must drop stale FU */
+            pkt.ts = 1000; pkt.payload = fu_start; pkt.payload_len = sizeof(fu_start);
+            assert(ngx_webrtc_h265_depack_rtp(&dp265, &pkt, test_ex_flv_emit, &rt) == NGX_OK);
+            assert(dp265.fu_active);
+            pkt.ts = 2000; pkt.payload = fu_cont; pkt.payload_len = sizeof(fu_cont);
+            assert(ngx_webrtc_h265_depack_rtp(&dp265, &pkt, test_ex_flv_emit, &rt) == NGX_OK);
+            assert(!dp265.fu_active && dp265.au_len == 5);
+        }
+
+        /* 6c. AV1 >32-bit LEB128 & cross-ts stale OBU fragment reset */
+        {
+            /* 5-byte LEB128 encoding 0x100000000 (> UINT32_MAX) */
+            u_char  bad_av1_flv[] = {
+                0x91, 'a', 'v', '0', '1',
+                0x32, 0x80, 0x80, 0x80, 0x80, 0x10, 0xaa, 0xbb
+            };
+            u_char  frag_start[] = { 0x50, 0x30, 0x11, 0x22 }; /* Z=0,Y=1,W=1 */
+            u_char  frag_cont[]  = { 0x90, 0x33, 0x44 };       /* Z=1,Y=0,W=1 */
+
+            ngx_memzero(&rt, sizeof(rt));
+            assert(ngx_webrtc_av1_packetize_flv(bad_av1_flv, sizeof(bad_av1_flv), 100,
+                                                NULL, NULL,
+                                                test_av1_rtp_emit, &rt) == NGX_OK);
+            assert(rt.rtp_pkts == 0);
+
+            assert(ngx_webrtc_av1_depack_init(&dpav1, pool) == NGX_OK);
+            ngx_memzero(&pkt, sizeof(pkt));
+            pkt.ts = 3000; pkt.payload = frag_start; pkt.payload_len = sizeof(frag_start);
+            assert(ngx_webrtc_av1_depack_rtp(&dpav1, &pkt, test_ex_flv_emit, &rt) == NGX_OK);
+            assert(dpav1.frag_active);
+            pkt.ts = 4000; pkt.payload = frag_cont; pkt.payload_len = sizeof(frag_cont);
+            assert(ngx_webrtc_av1_depack_rtp(&dpav1, &pkt, test_ex_flv_emit, &rt) == NGX_OK);
+            assert(!dpav1.frag_active && dpav1.tu_len == 5);
+        }
+
+        printf("[PASS] H.265 & AV1 security regression tests (overflow/LEB128/FU/cross-ts)\n");
+    }
+
+    /* 7. SDP multi-codec parsing, codec switching, answer generation & sanitization */
+    {
+        static const char  multi_offer[] =
+            "v=0\r\n"
+            "o=- 1 2 IN IP4 127.0.0.1\r\n"
+            "s=-\r\n"
+            "t=0 0\r\n"
+            "a=group:BUNDLE 0 1\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 96 97 98 100\r\n"
+            "c=IN IP4 0.0.0.0\r\n"
+            "a=ice-ufrag:ufrag1234\r\n"
+            "a=ice-pwd:password1234567890123456\r\n"
+            "a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n"
+            "a=setup:actpass\r\n"
+            "a=mid:0\r\n"
+            "a=recvonly\r\n"
+            "a=rtcp-mux\r\n"
+            "a=rtpmap:96 H264/90000\r\n"
+            "a=fmtp:96 packetization-mode=1;profile-level-id=42e01f\r\n"
+            "a=rtpmap:97 rtx/90000\r\n"
+            "a=fmtp:97 apt=96\r\n"
+            "a=rtpmap:98 AV1/90000\r\n"
+            "a=fmtp:98 profile=0;level-idx=5;tier=0\r\n"
+            "a=rtpmap:100 H265/90000\r\n"
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+            "c=IN IP4 0.0.0.0\r\n"
+            "a=mid:1\r\n"
+            "a=recvonly\r\n"
+            "a=rtcp-mux\r\n"
+            "a=rtpmap:111 opus/48000/2\r\n";
+
+        static const char  bad_ufrag_offer[] =
+            "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+            "a=ice-ufrag:bad ufrag\r\na=rtpmap:96 H264/90000\r\n";
+
+        static const char  bad_fp_offer[] =
+            "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+            "a=fingerprint:sha-256 NOTHEX\r\na=rtpmap:96 H264/90000\r\n";
+
+        ngx_webrtc_sdp_offer_t          offer;
+        ngx_webrtc_sdp_answer_params_t  ap;
+        ngx_str_t                       ans;
+
+        assert(ngx_webrtc_sdp_parse_offer((const u_char *) multi_offer,
+                                          sizeof(multi_offer) - 1,
+                                          &offer, &log) == NGX_OK);
+        assert(offer.video_idx == 0 && offer.audio_idx == 1);
+        /* m-line lists 96 (H264) first, with RTX 97 */
+        assert(offer.media[0].video_codec == NGX_WEBRTC_VIDEO_H264);
+        assert(offer.media[0].selected_pt == 96);
+        assert(offer.media[0].rtx_pt == 97);
+
+        /* Switch to AV1 -> must update PT=98 and clear stale H.264 rtx_pt */
+        assert(ngx_webrtc_sdp_select_video_codec(&offer, NGX_WEBRTC_VIDEO_AV1) == NGX_OK);
+        assert(offer.media[0].video_codec == NGX_WEBRTC_VIDEO_AV1);
+        assert(offer.media[0].selected_pt == 98);
+        assert(offer.media[0].rtx_pt == -1);
+
+        /* Switch to H265 -> PT=100 */
+        assert(ngx_webrtc_sdp_select_video_codec(&offer, NGX_WEBRTC_VIDEO_H265) == NGX_OK);
+        assert(offer.media[0].video_codec == NGX_WEBRTC_VIDEO_H265);
+        assert(offer.media[0].selected_pt == 100);
+
+        /* Build SDP Answer for H265 */
+        ngx_memzero(&ap, sizeof(ap));
+        ngx_str_set(&ap.local_ufrag, "srvufrag");
+        ngx_str_set(&ap.local_pwd, "srvpassword12345678901234");
+        ngx_str_set(&ap.local_fingerprint,
+                    "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99");
+        ngx_str_set(&ap.candidate_ip, "127.0.0.1");
+        ngx_str_set(&ap.stream_id, "test_stream");
+        ap.candidate_port = 8000;
+        ap.video_ssrc = 0x12345678;
+        ap.audio_ssrc = 0x87654321;
+        ap.is_publisher = 0;
+        assert(ngx_webrtc_sdp_build_answer(pool, &offer, &ap, &ans) == NGX_OK);
+        assert(ans.len > 0 && strstr((const char *) ans.data, "H265/90000") != NULL);
+
+        /* Sanitization rejections */
+        assert(ngx_webrtc_sdp_parse_offer((const u_char *) bad_ufrag_offer,
+                                          sizeof(bad_ufrag_offer) - 1,
+                                          &offer, &log) == NGX_ERROR);
+        assert(ngx_webrtc_sdp_parse_offer((const u_char *) bad_fp_offer,
+                                          sizeof(bad_fp_offer) - 1,
+                                          &offer, &log) == NGX_ERROR);
+        printf("[PASS] SDP multi-codec parse, codec switch (rtx_pt reset), answer build & sanitization\n");
     }
 
     ngx_webrtc_srtp_global_shutdown();

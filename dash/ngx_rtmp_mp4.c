@@ -270,7 +270,7 @@ ngx_rtmp_mp4_write_mvhd(ngx_buf_t *b)
     ngx_rtmp_mp4_field_32(b, 0);
 
     /* next track id */
-    ngx_rtmp_mp4_field_32(b, 1);
+    ngx_rtmp_mp4_field_32(b, 2);
 
     ngx_rtmp_mp4_update_box_size(b, pos);
 
@@ -324,8 +324,8 @@ ngx_rtmp_mp4_write_tkhd(ngx_rtmp_session_t *s, ngx_buf_t *b,
     ngx_rtmp_mp4_write_matrix(b, 1, 0, 0, 1, 0, 0);
 
     if (ttype == NGX_RTMP_MP4_VIDEO_TRACK) {
-        ngx_rtmp_mp4_field_32(b, (uint32_t) codec_ctx->width << 16);
-        ngx_rtmp_mp4_field_32(b, (uint32_t) codec_ctx->height << 16);
+        ngx_rtmp_mp4_field_32(b, (uint32_t) (codec_ctx->width ? codec_ctx->width : 640) << 16);
+        ngx_rtmp_mp4_field_32(b, (uint32_t) (codec_ctx->height ? codec_ctx->height : 360) << 16);
     } else {
         ngx_rtmp_mp4_field_32(b, 0);
         ngx_rtmp_mp4_field_32(b, 0);
@@ -495,6 +495,7 @@ ngx_rtmp_mp4_write_avcc(ngx_rtmp_session_t *s, ngx_buf_t *b)
     u_char                *pos, *p;
     ngx_chain_t           *in;
     ngx_rtmp_codec_ctx_t  *codec_ctx;
+    const char            *cfg_box;
 
     codec_ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_codec_module);
 
@@ -507,26 +508,48 @@ ngx_rtmp_mp4_write_avcc(ngx_rtmp_session_t *s, ngx_buf_t *b)
         return NGX_ERROR;
     }
 
-    pos = ngx_rtmp_mp4_start_box(b, "avcC");
-
-    /* assume config fits one chunk (highly probable) */
-
-    /*
-     * Skip:
-     * - flv fmt
-     * - H264 CONF/PICT (0x00)
-     * - 0
-     * - 0
-     * - 0
-     */
-
-    p = in->buf->pos + 5;
-
-    if (p < in->buf->last) {
-        ngx_rtmp_mp4_data(b, p, (size_t) (in->buf->last - p));
+    if (codec_ctx->video_codec_id == NGX_RTMP_VIDEO_H265) {
+        cfg_box = "hvcC";
+    } else if (codec_ctx->video_codec_id == NGX_RTMP_VIDEO_AV1) {
+        cfg_box = "av1C";
     } else {
-        ngx_log_error(NGX_LOG_ERR, s->connection->log, ngx_errno,
-                      "dash: invalid avcc received");
+        cfg_box = "avcC";
+    }
+
+    pos = ngx_rtmp_mp4_start_box(b, cfg_box);
+
+    /* Skip 5-byte FLV / Enhanced FLV sequence header prefix across chain safely */
+    {
+        size_t       skip = 5;
+        ngx_chain_t *cl = in;
+        size_t       written = 0;
+
+        for (; cl; cl = cl->next) {
+            size_t  blen;
+            if (cl->buf == NULL || cl->buf->last < cl->buf->pos) {
+                continue;
+            }
+            blen = (size_t) (cl->buf->last - cl->buf->pos);
+            if (skip >= blen) {
+                skip -= blen;
+                continue;
+            }
+            p = cl->buf->pos + skip;
+            blen -= skip;
+            skip = 0;
+            if (ngx_rtmp_mp4_data(b, p, blen) != NGX_OK) {
+                ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
+                              "dash: video config record overflow");
+                return NGX_ERROR;
+            }
+            written += blen;
+        }
+
+        if (written == 0) {
+            ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
+                          "dash: invalid video config record received");
+            return NGX_ERROR;
+        }
     }
 
     ngx_rtmp_mp4_update_box_size(b, pos);
@@ -540,10 +563,19 @@ ngx_rtmp_mp4_write_video(ngx_rtmp_session_t *s, ngx_buf_t *b)
 {
     u_char                *pos;
     ngx_rtmp_codec_ctx_t  *codec_ctx;
+    const char            *sample_box;
 
     codec_ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_codec_module);
 
-    pos = ngx_rtmp_mp4_start_box(b, "avc1");
+    if (codec_ctx->video_codec_id == NGX_RTMP_VIDEO_H265) {
+        sample_box = "hvc1";
+    } else if (codec_ctx->video_codec_id == NGX_RTMP_VIDEO_AV1) {
+        sample_box = "av01";
+    } else {
+        sample_box = "avc1";
+    }
+
+    pos = ngx_rtmp_mp4_start_box(b, sample_box);
 
     /* reserved */
     ngx_rtmp_mp4_field_32(b, 0);
@@ -561,9 +593,9 @@ ngx_rtmp_mp4_write_video(ngx_rtmp_session_t *s, ngx_buf_t *b)
     ngx_rtmp_mp4_field_32(b, 0);
     ngx_rtmp_mp4_field_32(b, 0);
 
-    /* width & height */
-    ngx_rtmp_mp4_field_16(b, (uint16_t) codec_ctx->width);
-    ngx_rtmp_mp4_field_16(b, (uint16_t) codec_ctx->height);
+    /* width & height (Chrome MSE rejects 0x0 visual sample entry) */
+    ngx_rtmp_mp4_field_16(b, (uint16_t) (codec_ctx->width ? codec_ctx->width : 640));
+    ngx_rtmp_mp4_field_16(b, (uint16_t) (codec_ctx->height ? codec_ctx->height : 360));
 
     /* horizontal & vertical resolutions 72 dpi */
     ngx_rtmp_mp4_field_32(b, 0x00480000);
@@ -699,19 +731,17 @@ ngx_rtmp_mp4_write_audio(ngx_rtmp_session_t *s, ngx_buf_t *b)
     ngx_rtmp_mp4_field_32(b, 0);
 
     /* channel count */
-    ngx_rtmp_mp4_field_16(b, (uint16_t) codec_ctx->audio_channels);
+    ngx_rtmp_mp4_field_16(b, (uint16_t) (codec_ctx->audio_channels ? codec_ctx->audio_channels : 2));
 
     /* sample size */
-    ngx_rtmp_mp4_field_16(b, (uint16_t) (codec_ctx->sample_size * 8));
+    ngx_rtmp_mp4_field_16(b, (uint16_t) (codec_ctx->sample_size ? codec_ctx->sample_size * 8 : 16));
 
     /* reserved */
     ngx_rtmp_mp4_field_32(b, 0);
 
-    /* time scale */
-    ngx_rtmp_mp4_field_16(b, 1000);
-
-    /* sample rate */
-    ngx_rtmp_mp4_field_16(b, (uint16_t) codec_ctx->sample_rate);
+    /* sample rate (16.16 fixed-point per ISO/IEC 14496-12 AudioSampleEntry) */
+    ngx_rtmp_mp4_field_16(b, (uint16_t) (codec_ctx->sample_rate ? codec_ctx->sample_rate : 48000));
+    ngx_rtmp_mp4_field_16(b, 0);
 
     ngx_rtmp_mp4_write_esds(s, b);
 #if 0
@@ -1110,8 +1140,8 @@ ngx_rtmp_mp4_write_sidx(ngx_buf_t *b, ngx_uint_t reference_size,
     /* earliest presentation time */
     ngx_rtmp_mp4_field_32(b, earliest_pres_time);
 
-    /* first offset */
-    ngx_rtmp_mp4_field_32(b, duration); /*TODO*/
+    /* first offset (0: moof immediately follows sidx) */
+    ngx_rtmp_mp4_field_32(b, 0);
 
     /* reserved */
     ngx_rtmp_mp4_field_16(b, 0);

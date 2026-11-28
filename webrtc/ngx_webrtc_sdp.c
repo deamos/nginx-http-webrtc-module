@@ -208,6 +208,8 @@ ngx_webrtc_sdp_contains_ci(const u_char *hay, size_t hay_len,
 typedef struct {
     ngx_int_t  pt;
     ngx_int_t  is_h264;
+    ngx_int_t  is_h265;
+    ngx_int_t  is_av1;
     ngx_int_t  is_opus;
     ngx_int_t  is_pcmu;
     ngx_int_t  is_pcma;
@@ -229,12 +231,16 @@ ngx_webrtc_sdp_parse_offer(const u_char *data, size_t len,
     ngx_webrtc_sdp_media_t  *cur;
     ngx_webrtc_pt_info_t     pts[NGX_WEBRTC_SDP_MAX_MEDIA][32];
     ngx_uint_t               npts[NGX_WEBRTC_SDP_MAX_MEDIA];
+    ngx_int_t                mline_pts[NGX_WEBRTC_SDP_MAX_MEDIA][32];
+    ngx_uint_t               nmline_pts[NGX_WEBRTC_SDP_MAX_MEDIA];
     ngx_uint_t               mi, pi;
     ngx_int_t                cur_idx;
 
     ngx_memzero(offer, sizeof(ngx_webrtc_sdp_offer_t));
     ngx_memzero(pts, sizeof(pts));
     ngx_memzero(npts, sizeof(npts));
+    ngx_memzero(mline_pts, sizeof(mline_pts));
+    ngx_memzero(nmline_pts, sizeof(nmline_pts));
 
     offer->video_idx = -1;
     offer->audio_idx = -1;
@@ -276,6 +282,10 @@ ngx_webrtc_sdp_parse_offer(const u_char *data, size_t len,
             cur->rtx_pt = -1;
             cur->h264_best_pt = -1;
             cur->h264_best_score = -1;
+            cur->h265_best_pt = -1;
+            cur->h265_best_score = -1;
+            cur->av1_best_pt = -1;
+            cur->av1_best_score = -1;
             cur->direction = NGX_WEBRTC_DIR_SENDRECV;
             cur->setup = offer->session_setup;
 
@@ -293,6 +303,37 @@ ngx_webrtc_sdp_parse_offer(const u_char *data, size_t len,
                 cur->type = NGX_WEBRTC_MEDIA_APPLICATION;
             } else {
                 cur->type = NGX_WEBRTC_MEDIA_UNKNOWN;
+            }
+
+            /* Record m-line payload type preference order (after 3 space-delimited fields) */
+            {
+                const u_char  *mp = val;
+                const u_char  *mend = val + val_len;
+                ngx_uint_t     spaces = 0;
+
+                while (mp < mend && spaces < 3) {
+                    if (*mp == ' ') {
+                        spaces++;
+                    }
+                    mp++;
+                }
+                while (mp < mend && nmline_pts[cur_idx] < 32) {
+                    ngx_int_t  mpt;
+                    while (mp < mend && *mp == ' ') {
+                        mp++;
+                    }
+                    if (mp >= mend) {
+                        break;
+                    }
+                    mpt = ngx_webrtc_sdp_parse_int(mp, mend, &mp);
+                    if (mpt >= 0 && mpt <= 127) {
+                        mline_pts[cur_idx][nmline_pts[cur_idx]++] = mpt;
+                    } else {
+                        while (mp < mend && *mp != ' ') {
+                            mp++;
+                        }
+                    }
+                }
             }
 
             continue;
@@ -432,6 +473,14 @@ ngx_webrtc_sdp_parse_offer(const u_char *data, size_t len,
 
                 if (ngx_webrtc_sdp_contains_ci(codec, clen, "H264/90000")) {
                     info->is_h264 = 1;
+                    info->score = 10;
+                } else if (ngx_webrtc_sdp_contains_ci(codec, clen, "H265/90000") ||
+                           ngx_webrtc_sdp_contains_ci(codec, clen, "HEVC/90000"))
+                {
+                    info->is_h265 = 1;
+                    info->score = 10;
+                } else if (ngx_webrtc_sdp_contains_ci(codec, clen, "AV1/90000")) {
+                    info->is_av1 = 1;
                     info->score = 10;
                 } else if (ngx_webrtc_sdp_contains_ci(codec, clen, "opus/48000")) {
                     info->is_opus = 1;
@@ -579,19 +628,85 @@ ngx_webrtc_sdp_parse_offer(const u_char *data, size_t len,
         }
 
         if (m->type == NGX_WEBRTC_MEDIA_VIDEO) {
+            ngx_int_t   h264_pi = -1, h265_pi = -1, av1_pi = -1;
+            ngx_uint_t  k;
+
             for (pi = 0; pi < npts[mi]; pi++) {
-                if (pts[mi][pi].is_h264 && pts[mi][pi].score > best_score) {
-                    best_score = pts[mi][pi].score;
-                    best_pi = (ngx_int_t) pi;
+                if (pts[mi][pi].is_h264 &&
+                    pts[mi][pi].score > m->h264_best_score)
+                {
+                    m->h264_best_score = pts[mi][pi].score;
+                    m->h264_best_pt = pts[mi][pi].pt;
+                    h264_pi = (ngx_int_t) pi;
+                    ngx_webrtc_sdp_copy_str(m->h264_fmtp, sizeof(m->h264_fmtp),
+                        pts[mi][pi].fmtp, ngx_strlen(pts[mi][pi].fmtp));
+                } else if (pts[mi][pi].is_h265 &&
+                           pts[mi][pi].score > m->h265_best_score)
+                {
+                    m->h265_best_score = pts[mi][pi].score;
+                    m->h265_best_pt = pts[mi][pi].pt;
+                    h265_pi = (ngx_int_t) pi;
+                    ngx_webrtc_sdp_copy_str(m->h265_fmtp, sizeof(m->h265_fmtp),
+                        pts[mi][pi].fmtp, ngx_strlen(pts[mi][pi].fmtp));
+                } else if (pts[mi][pi].is_av1 &&
+                           pts[mi][pi].score > m->av1_best_score)
+                {
+                    m->av1_best_score = pts[mi][pi].score;
+                    m->av1_best_pt = pts[mi][pi].pt;
+                    av1_pi = (ngx_int_t) pi;
+                    ngx_webrtc_sdp_copy_str(m->av1_fmtp, sizeof(m->av1_fmtp),
+                        pts[mi][pi].fmtp, ngx_strlen(pts[mi][pi].fmtp));
                 }
             }
+
+            /* Pick first supported codec according to m-line order */
+            for (k = 0; k < nmline_pts[mi] && best_pi < 0; k++) {
+                ngx_int_t  mpt = mline_pts[mi][k];
+                for (pi = 0; pi < npts[mi]; pi++) {
+                    if (pts[mi][pi].pt != mpt) {
+                        continue;
+                    }
+                    if (pts[mi][pi].is_h264 && h264_pi >= 0) {
+                        best_pi = h264_pi;
+                        m->video_codec = NGX_WEBRTC_VIDEO_H264;
+                        m->selected_pt = m->h264_best_pt;
+                        break;
+                    }
+                    if (pts[mi][pi].is_h265 && h265_pi >= 0) {
+                        best_pi = h265_pi;
+                        m->video_codec = NGX_WEBRTC_VIDEO_H265;
+                        m->selected_pt = m->h265_best_pt;
+                        break;
+                    }
+                    if (pts[mi][pi].is_av1 && av1_pi >= 0) {
+                        best_pi = av1_pi;
+                        m->video_codec = NGX_WEBRTC_VIDEO_AV1;
+                        m->selected_pt = m->av1_best_pt;
+                        break;
+                    }
+                }
+            }
+
+            /* Fallback if m-line had no matching PT list */
+            if (best_pi < 0) {
+                if (h264_pi >= 0) {
+                    best_pi = h264_pi;
+                    m->video_codec = NGX_WEBRTC_VIDEO_H264;
+                    m->selected_pt = m->h264_best_pt;
+                } else if (h265_pi >= 0) {
+                    best_pi = h265_pi;
+                    m->video_codec = NGX_WEBRTC_VIDEO_H265;
+                    m->selected_pt = m->h265_best_pt;
+                } else if (av1_pi >= 0) {
+                    best_pi = av1_pi;
+                    m->video_codec = NGX_WEBRTC_VIDEO_AV1;
+                    m->selected_pt = m->av1_best_pt;
+                }
+            }
+
             if (best_pi >= 0) {
-                m->selected_pt = pts[mi][best_pi].pt;
-                m->h264_best_pt = m->selected_pt;
                 m->has_nack = pts[mi][best_pi].has_nack;
                 m->has_pli = pts[mi][best_pi].has_pli;
-                ngx_webrtc_sdp_copy_str(m->h264_fmtp, sizeof(m->h264_fmtp),
-                    pts[mi][best_pi].fmtp, ngx_strlen(pts[mi][best_pi].fmtp));
 
                 /* Look for matching RTX payload type */
                 for (pi = 0; pi < npts[mi]; pi++) {
@@ -635,6 +750,58 @@ ngx_webrtc_sdp_parse_offer(const u_char *data, size_t len,
     }
 
     return NGX_OK;
+}
+
+
+ngx_int_t
+ngx_webrtc_sdp_select_video_codec(ngx_webrtc_sdp_offer_t *offer,
+    ngx_webrtc_video_codec_e want)
+{
+    ngx_webrtc_sdp_media_t  *vm;
+
+    if (offer == NULL || offer->video_idx < 0) {
+        return NGX_ERROR;
+    }
+
+    vm = &offer->media[offer->video_idx];
+
+    switch (want) {
+    case NGX_WEBRTC_VIDEO_H264:
+        if (vm->h264_best_pt < 0) {
+            return NGX_ERROR;
+        }
+        if (vm->video_codec != NGX_WEBRTC_VIDEO_H264) {
+            vm->rtx_pt = -1;
+        }
+        vm->selected_pt = vm->h264_best_pt;
+        vm->video_codec = NGX_WEBRTC_VIDEO_H264;
+        return NGX_OK;
+
+    case NGX_WEBRTC_VIDEO_H265:
+        if (vm->h265_best_pt < 0) {
+            return NGX_ERROR;
+        }
+        if (vm->video_codec != NGX_WEBRTC_VIDEO_H265) {
+            vm->rtx_pt = -1;
+        }
+        vm->selected_pt = vm->h265_best_pt;
+        vm->video_codec = NGX_WEBRTC_VIDEO_H265;
+        return NGX_OK;
+
+    case NGX_WEBRTC_VIDEO_AV1:
+        if (vm->av1_best_pt < 0) {
+            return NGX_ERROR;
+        }
+        if (vm->video_codec != NGX_WEBRTC_VIDEO_AV1) {
+            vm->rtx_pt = -1;
+        }
+        vm->selected_pt = vm->av1_best_pt;
+        vm->video_codec = NGX_WEBRTC_VIDEO_AV1;
+        return NGX_OK;
+
+    default:
+        return NGX_ERROR;
+    }
 }
 
 
@@ -744,6 +911,11 @@ ngx_webrtc_sdp_build_answer(ngx_pool_t *pool,
         dir_str = params->is_publisher ? "recvonly" : "sendonly";
 
         if (m->type == NGX_WEBRTC_MEDIA_VIDEO) {
+            const char  *vcodec_name =
+                (m->video_codec == NGX_WEBRTC_VIDEO_H265) ? "H265/90000" :
+                (m->video_codec == NGX_WEBRTC_VIDEO_AV1)  ? "AV1/90000"  :
+                                                            "H264/90000";
+
             p = ngx_slprintf(p, end,
                 "m=video 9 UDP/TLS/RTP/SAVPF %i\r\n"
                 "c=IN IP4 0.0.0.0\r\n"
@@ -756,7 +928,7 @@ ngx_webrtc_sdp_build_answer(ngx_pool_t *pool,
                 "a=rtcp-mux\r\n"
                 "a=rtcp-rsize\r\n"
                 "a=%s\r\n"
-                "a=rtpmap:%i H264/90000\r\n",
+                "a=rtpmap:%i %s\r\n",
                 m->selected_pt,
                 m->mid,
                 &params->local_ufrag,
@@ -764,15 +936,28 @@ ngx_webrtc_sdp_build_answer(ngx_pool_t *pool,
                 &params->local_fingerprint,
                 setup_str,
                 dir_str,
-                m->selected_pt);
+                m->selected_pt,
+                vcodec_name);
 
-            if (m->h264_fmtp[0] != '\0') {
-                p = ngx_slprintf(p, end, "a=fmtp:%i %s\r\n",
-                    m->selected_pt, m->h264_fmtp);
+            if (m->video_codec == NGX_WEBRTC_VIDEO_H265) {
+                if (m->h265_fmtp[0] != '\0') {
+                    p = ngx_slprintf(p, end, "a=fmtp:%i %s\r\n",
+                        m->selected_pt, m->h265_fmtp);
+                }
+            } else if (m->video_codec == NGX_WEBRTC_VIDEO_AV1) {
+                if (m->av1_fmtp[0] != '\0') {
+                    p = ngx_slprintf(p, end, "a=fmtp:%i %s\r\n",
+                        m->selected_pt, m->av1_fmtp);
+                }
             } else {
-                p = ngx_slprintf(p, end,
-                    "a=fmtp:%i level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n",
-                    m->selected_pt);
+                if (m->h264_fmtp[0] != '\0') {
+                    p = ngx_slprintf(p, end, "a=fmtp:%i %s\r\n",
+                        m->selected_pt, m->h264_fmtp);
+                } else {
+                    p = ngx_slprintf(p, end,
+                        "a=fmtp:%i level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n",
+                        m->selected_pt);
+                }
             }
 
             p = ngx_slprintf(p, end,

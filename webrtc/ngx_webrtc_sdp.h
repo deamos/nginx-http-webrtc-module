@@ -39,6 +39,13 @@ typedef enum {
     NGX_WEBRTC_AUDIO_PCMA
 } ngx_webrtc_audio_codec_e;
 
+typedef enum {
+    NGX_WEBRTC_VIDEO_NONE = 0,
+    NGX_WEBRTC_VIDEO_H264,
+    NGX_WEBRTC_VIDEO_H265,
+    NGX_WEBRTC_VIDEO_AV1
+} ngx_webrtc_video_codec_e;
+
 typedef struct {
     ngx_webrtc_media_type_e   type;
     ngx_webrtc_dir_e          direction;
@@ -51,15 +58,24 @@ typedef struct {
     /* Selected codec payload type */
     ngx_int_t                 selected_pt;
     ngx_int_t                 rtx_pt;
+    ngx_webrtc_video_codec_e  video_codec;
     ngx_webrtc_audio_codec_e  audio_codec;
     ngx_flag_t                has_nack;
     ngx_flag_t                has_pli;
     ngx_flag_t                rtcp_mux;
 
-    /* Candidate H.264 / Opus tracking during parse */
+    /* Per-codec video candidates parsed from offer */
     ngx_int_t                 h264_best_pt;
     ngx_int_t                 h264_best_score;
     u_char                    h264_fmtp[128];
+
+    ngx_int_t                 h265_best_pt;
+    ngx_int_t                 h265_best_score;
+    u_char                    h265_fmtp[128];
+
+    ngx_int_t                 av1_best_pt;
+    ngx_int_t                 av1_best_score;
+    u_char                    av1_fmtp[128];
 
     uint32_t                  remote_ssrc;
 } ngx_webrtc_sdp_media_t;
@@ -91,6 +107,9 @@ typedef struct {
 
 ngx_int_t ngx_webrtc_sdp_parse_offer(const u_char *data, size_t len,
     ngx_webrtc_sdp_offer_t *offer, ngx_log_t *log);
+
+ngx_int_t ngx_webrtc_sdp_select_video_codec(ngx_webrtc_sdp_offer_t *offer,
+    ngx_webrtc_video_codec_e want);
 
 ngx_int_t ngx_webrtc_sdp_build_answer(ngx_pool_t *pool,
     const ngx_webrtc_sdp_offer_t *offer,

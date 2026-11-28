@@ -5,7 +5,7 @@ REPO_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 NGX_BIN="${1:-$REPO_DIR/.build/inst-static/sbin/nginx}"
 WORK_DIR="/tmp/nginx-webrtc-test"
 
-mkdir -p "$WORK_DIR/logs" /tmp/nginx-webrtc-rec/secondary /tmp/nginx-webrtc-hls
+mkdir -p "$WORK_DIR/logs" /tmp/nginx-webrtc-rec/secondary /tmp/nginx-webrtc-hls /tmp/nginx-webrtc-dash
 
 sed "s|TEST_WEBROOT_PATH|$REPO_DIR/test/webrtc|g" \
     "$REPO_DIR/test/webrtc/nginx.conf" > "$WORK_DIR/nginx.conf"

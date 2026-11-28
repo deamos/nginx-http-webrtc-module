@@ -63,6 +63,8 @@ RTMP_DEPS="                                                     \
                 $ngx_addon_dir/webrtc/ngx_webrtc_srtp.h         \
                 $ngx_addon_dir/webrtc/ngx_webrtc_rtp.h          \
                 $ngx_addon_dir/webrtc/ngx_webrtc_h264.h         \
+                $ngx_addon_dir/webrtc/ngx_webrtc_h265.h         \
+                $ngx_addon_dir/webrtc/ngx_webrtc_av1.h          \
                 $ngx_addon_dir/webrtc/ngx_webrtc_transcode.h    \
                 $ngx_addon_dir/webrtc/ngx_rtmp_webrtc_module.h  \
                 $ngx_addon_dir/webrtc/ngx_http_webrtc_module.h  \
@@ -113,6 +115,8 @@ RTMP_CORE_SRCS="                                                \
                 $ngx_addon_dir/webrtc/ngx_webrtc_srtp.c         \
                 $ngx_addon_dir/webrtc/ngx_webrtc_rtp.c          \
                 $ngx_addon_dir/webrtc/ngx_webrtc_h264.c         \
+                $ngx_addon_dir/webrtc/ngx_webrtc_h265.c         \
+                $ngx_addon_dir/webrtc/ngx_webrtc_av1.c          \
                 $ngx_addon_dir/webrtc/ngx_webrtc_transcode.c    \
                 $ngx_addon_dir/webrtc/ngx_rtmp_webrtc_module.c  \
                 "

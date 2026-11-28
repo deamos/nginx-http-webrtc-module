@@ -20,15 +20,15 @@ It preserves **100% backward compatibility** with every directive and feature fr
 
 | Features | nginx-http-webrtc-module | nginx-http-flv-module | nginx-rtmp-module | Remarks |
 | :-- | :-: | :-: | :-: | :-- |
-| **WebRTC Ingest (WHIP, RFC 9725)** | √ | x | x | OBS Studio, browsers, FFmpeg, GStreamer |
-| **WebRTC Egress (WHEP)** | √ | x | x | Ultra-low-latency browser playback |
-| **Bidirectional `RTMP <-> WebRTC` Bridge** | √ | x | x | Shared per-stream H.264 packetizer & `AAC <-> Opus` transcoder |
+| **WebRTC Ingest (WHIP, RFC 9725)** | √ | x | x | H.264, **H.265 (HEVC)**, & **AV1** (OBS Studio, browsers, FFmpeg, GStreamer) |
+| **WebRTC Egress (WHEP)** | √ | x | x | Ultra-low-latency browser playback (H.264, **H.265**, **AV1**) |
+| **Bidirectional `RTMP <-> WebRTC` Bridge** | √ | x | x | Legacy + **Enhanced RTMP (`hvc1`/`av01`)** & `AAC <-> Opus` transcoder |
 | **`WebRTC -> WebRTC` Fast-Path** | √ | x | x | Direct RTP forwarding (zero double audio transcoding) |
 | **RTCP NACK & Periodic Compound PLI** | √ | x | x | Loss recovery, instant viewer joins, clean HLS/recording keyframes |
 | **Multi-App WebRTC & Recording** | √ | x | x | Full `record` + `/control/record/*` support for WHIP streams |
 | **WebRTC `on_*` Callbacks & Redirects** | √ | x | x | `on_connect`/`on_publish`/`on_play`/`on_*_done`/`on_update` + `307` passthrough |
-| HTTP-FLV (HTTP/1.x for play) | √ | √ | x | HTTPS-FLV and chunked response supported |
-| HLS & MPEG-DASH | √ | √ | √ | Works from both RTMP and WHIP publishers |
+| HTTP-FLV (HTTP/1.x for play) | √ | √ | x | HTTPS-FLV, chunked response, & Enhanced FLV (**H.265 `hvc1`**, **AV1 `av01`**) |
+| HLS & MPEG-DASH | √ | √ | √ | H.264 & **H.265** MPEG-TS HLS; H.264, **H.265**, & **AV1** MPEG-DASH fMP4 |
 | GOP cache | √ | √ | x | Works for HTTP-FLV/RTMP viewers watching RTMP or WHIP streams |
 | Virtual Host | √ | √ | x | |
 | Omit `listen` directive | √ | √ | Partial | At least one `listen` directive is required |
@@ -47,7 +47,7 @@ It preserves **100% backward compatibility** with every directive and feature fr
 * **NGINX Version**: Verified against **NGINX 1.31.9** for both **static** (`--add-module`) and **dynamic** (`--add-dynamic-module`) compilation. (Dynamic modules require NGINX >= 1.9.11.)
 * **Operating Systems**: Linux / WSL2 (recommended), FreeBSD, macOS.
 * **Publishers**: [OBS Studio](https://obsproject.com) (WHIP & RTMP), modern WebRTC browsers (Chrome, Firefox, Safari, Edge), [FFmpeg](https://ffmpeg.org), GStreamer.
-* **Players**: Any WebRTC browser (WHEP), [mpegts.js](https://github.com/xqq/mpegts.js) / [flv.js](https://github.com/Bilibili/flv.js) (HTTP-FLV), [hls.js](https://github.com/video-dev/hls.js) / Safari (HLS), [VLC](https://www.videolan.org) (RTMP & HTTP-FLV), `ffplay`.
+* **Players**: Any WebRTC browser (WHEP), [mpegts.js](https://github.com/xqq/mpegts.js) >= 1.8.0 (HTTP-FLV including H.265 & AV1) / [flv.js](https://github.com/Bilibili/flv.js), [hls.js](https://github.com/video-dev/hls.js) / Safari (HLS), [dash.js](https://github.com/Dash-Industry-Forum/dash.js) (MPEG-DASH fMP4 for H.264/H.265/AV1), [VLC](https://www.videolan.org) (RTMP & HTTP-FLV), `ffplay`.
 
 ---
 
@@ -149,15 +149,20 @@ In **OBS Studio**:
 * **Server**: `http://example.com:8080/whip/live/mystream`
 * **Bearer Token**: *(optional, or append `?token=...` query parameters for `on_publish`)*
 
-WHIP ingest automatically bridges H.264 video and Opus audio (`Opus -> AAC`) onto the internal RTMP bus, so a single WHIP publisher simultaneously feeds **WHEP**, **HTTP-FLV**, **RTMP**, **HLS**, **MPEG-DASH**, **Recording**, and **RTMP `push` relays**.
+WHIP ingest automatically bridges **H.264**, **H.265 (HEVC)**, or **AV1** video and Opus audio (`Opus -> AAC`) onto the internal RTMP / Enhanced RTMP bus, so a single WHIP publisher simultaneously feeds **WHEP**, **HTTP-FLV**, **RTMP**, **HLS** (H.264 & H.265), **MPEG-DASH fMP4** (H.264, H.265, & AV1), **Recording**, and **RTMP `push` relays**.
 
-#### via RTMP
+#### via RTMP / Enhanced RTMP
 
 ```bash
+# Legacy H.264 + AAC
 ffmpeg -re -i input.mp4 -c copy -f flv rtmp://example.com[:port]/appname/streamname
+
+# Enhanced RTMP H.265 (HEVC) or AV1 (FFmpeg 6.1+ / OBS Studio 29+)
+ffmpeg -re -i input.mp4 -c:v libx265 -x265-params bframes=0 -c:a aac -f flv rtmp://example.com[:port]/appname/streamname
+ffmpeg -re -i input.mp4 -c:v libsvtav1 -preset 10 -c:a aac -f flv rtmp://example.com[:port]/appname/streamname
 ```
 
-> **Tip for `RTMP -> WebRTC`**: Browsers decode WebRTC H.264 best without B-frames. When publishing over RTMP (e.g. from OBS or FFmpeg) for WHEP playback, configure x264 `tune=zerolatency` or `bframes=0`. You can also control B-frame handling via `webrtc_bframe_mode warn|pass|drop;`.
+> **Tip for `RTMP -> WebRTC`**: Browsers decode WebRTC H.264/H.265 best without B-frames. When publishing over RTMP (e.g. from OBS or FFmpeg) for WHEP playback, configure x264 `tune=zerolatency` or `bframes=0`. You can also control B-frame handling via `webrtc_bframe_mode warn|pass|drop;`.
 
 ### Play
 
@@ -166,7 +171,7 @@ ffmpeg -re -i input.mp4 -c copy -f flv rtmp://example.com[:port]/appname/streamn
 * REST path: `http://example.com[:port]/whep/<app>/<stream>`
 * Query params: `http://example.com[:port]/whep?app=<app>&stream=<stream>[&port=1935]`
 
-Works seamlessly whether the publisher connected via **WHIP** (direct RTP fast-path) or **RTMP** (H.264 AVCC → RTP + `AAC -> Opus` transcoding).
+Works seamlessly whether the publisher connected via **WHIP** (direct RTP fast-path) or **RTMP / Enhanced RTMP** (H.264/H.265/AV1 → RTP + `AAC -> Opus` transcoding). WHEP automatically negotiates the active publisher's video codec (or returns HTTP `406 Not Acceptable` if the viewer's SDP offer does not support the stream's codec).
 
 #### via HTTP-FLV
 
@@ -228,10 +233,10 @@ Callbacks receive `flashver=webrtc-whip 1.0` (WHIP) or `flashver=webrtc-whep 1.0
 | `webrtc_dtls_key <path>;` | `rtmp` | *(ephemeral)* | Optional PEM private key for DTLS. |
 | `webrtc_timeout <time>;` | `rtmp` | `15s` | Idle UDP session timeout before auto-closing the stream. |
 | `webrtc_nack on\|off;` | `rtmp` | `on` | Enable RFC 4585 RTCP NACK packet-loss retransmission. |
-| `webrtc_nack_buffer_size <n>;` | `rtmp` | `512` | Per-viewer RTP packet buffer size for NACK retransmission. |
+| `webrtc_nack_buffer_size <n>;` | `rtmp` | `512` | Shared per-publisher RTP packet ring buffer size for NACK retransmission. |
 | `webrtc_max_sessions <n>;` | `rtmp` | `256` | Maximum concurrent WebRTC sessions per worker (`0` = unlimited). |
 | `webrtc_audio_transcode on\|off;` | `rtmp`, `server`, `application` | `on` | Enable shared per-stream bidirectional `AAC <-> Opus` transcoding. |
-| `webrtc_bframe_mode warn\|pass\|drop;` | `rtmp`, `server`, `application` | `warn` | Handling of RTMP H.264 B-frames (`CompositionTime != 0`). |
+| `webrtc_bframe_mode warn\|pass\|drop;` | `rtmp`, `server`, `application` | `warn` | Handling of RTMP H.264 / H.265 B-frames (`CompositionTime != 0`). |
 | `webrtc_wait_key on\|off;` | `rtmp`, `server`, `application` | `on` | Wait for an IDR keyframe before sending video to newly joined WHEP viewers. |
 | `webrtc_keyframe_interval <time>;` | `rtmp`, `server`, `application` | `2s` | Interval for sending compound RTCP `RR + PLI` keyframe requests to WHIP publishers (ensures smooth HLS segments, recording, and quick viewer joins). |
 
@@ -311,8 +316,13 @@ http {
             add_header 'Access-Control-Allow-Origin' '*';
         }
 
-        # MPEG-DASH playback
+        # MPEG-DASH fMP4 playback (supports H.264, H.265, & AV1)
         location /dash {
+            types {
+                application/dash+xml mpd;
+                video/mp4 m4v;
+                audio/mp4 m4a;
+            }
             root /tmp;
             add_header 'Cache-Control' 'no-cache';
             add_header 'Access-Control-Allow-Origin' '*';
@@ -365,11 +375,17 @@ rtmp {
             webrtc_wait_key on;
             webrtc_keyframe_interval 2s;
 
-            # Simultaneous HLS output (works for both RTMP and WHIP publishers)
+            # Simultaneous HLS output (H.264 & H.265 MPEG-TS)
             hls on;
             hls_path /tmp/hls;
             hls_fragment 2s;
             hls_playlist_length 12s;
+
+            # Simultaneous MPEG-DASH fMP4 output (H.264, H.265, & AV1)
+            dash on;
+            dash_path /tmp/dash;
+            dash_fragment 2s;
+            dash_playlist_length 12s;
 
             # Manual recording via /control/record/start & /control/record/stop
             record all manual;
@@ -396,9 +412,22 @@ rtmp {
 
 ---
 
+## Scalability & Performance Architecture
+
+`nginx-http-webrtc-module` includes built-in, zero-configuration media-plane optimizations for high viewer density:
+
+* **O(1) Session Demux**: 1024-bucket intrusive hash tables keyed by `(ip, port)`, `local_ufrag`, and session `id` (with automatic peer re-indexing on NAT rebinding).
+* **Shared Per-Publisher NACK Ring Buffer**: Stores unencrypted RTP payloads once per publisher instead of duplicating per viewer, cutting NACK memory overhead by `N×` and eliminating per-viewer `memcpy`s on fan-out.
+* **Batched UDP I/O (`recvmmsg` / `sendmmsg`)**: Batches up to 32 UDP datagrams per syscall on Linux (with `recvfrom`/`sendto` fallback on other OSes) and caps per-tick UDP reads at 256 packets so bursts cannot starve HTTP/RTMP/timers.
+* **PLI Keyframe-Storm Coalescing**: Coalesces concurrent viewer PLI requests to at most 1 PLI per 500 ms per publisher.
+* **Adaptive UDP Socket Buffers & Single Sweep Timer**: Automatically negotiates 16 MB → 8 MB → 4 MB `SO_RCVBUF`/`SO_SNDBUF` and uses a single cancelable worker sweep timer for idle/pre-SRTP session cleanup.
+* **Horizontal Origin → Edge Fan-Out**: Combine `webrtc_redirect_passthrough on;` (HTTP `307` redirects from `on_play`/`on_publish`) with RTMP / Enhanced RTMP `pull`/`push` relays so WHEP viewers connect directly to regional Edge nodes without L4 UDP proxy hops.
+
+---
+
 ## Testing Console & Automated Verification
 
-A browser testing console (with OBS WHIP/RTMP helpers, browser WHIP publisher, side-by-side WHEP / HTTP-FLV / HLS players, `/control` buttons, and live `/stat` viewer) is included in [`test/webrtc/`](test/webrtc/):
+A browser testing console (with OBS WHIP/RTMP helpers, browser WHIP publisher with **H.264 / H.265 / AV1** preference selector, side-by-side **WHEP**, **HTTP-FLV (`mpegts.js@1.8.0`)**, **HLS**, and **MPEG-DASH (`dash.js@4.7.4`)** players, `/control` buttons, and live `/stat` viewer) is included in [`test/webrtc/`](test/webrtc/):
 
 ```bash
 ./test/webrtc/run_test.sh
@@ -406,7 +435,7 @@ A browser testing console (with OBS WHIP/RTMP helpers, browser WHIP publisher, s
 
 Then open **`http://localhost:8080/`** in your browser.
 
-To run the automated end-to-end verification suite against both the static and dynamic NGINX builds:
+To run the automated end-to-end verification suite against both the static and dynamic NGINX builds (covering WHIP/WHEP, UDP STUN, H.264/H.265/AV1 negotiation & Enhanced RTMP → DASH/HLS, `on_*` redirects, recording, and security checks):
 
 ```bash
 python3 test/webrtc/e2e_verify.py
@@ -417,7 +446,7 @@ python3 test/webrtc/e2e_verify.py
 ## Production Security Recommendations
 
 * **Serve WHIP/WHEP over HTTPS**: Always put `/whip` and `/whep` behind TLS (`listen 443 ssl;`) in production so SDP credentials (`ice-ufrag`, `ice-pwd`, DTLS fingerprints) and bearer tokens cannot be intercepted in transit.
-* **Authenticate Publishers & Viewers**: Configure `on_publish` / `on_play` (or NGINX `auth_request`) and rate-limiting (`limit_req_zone`) on `/whip` and `/whep`.
+* **Authenticate Publishers & Viewers**: Configure `on_publish` / `on_play` (or NGINX `auth_request`) and rate-limiting (`limit_req_zone`) on `/whip` and `/whep`. Session `DELETE`/`PATCH` requests automatically enforce `Authorization` header binding (SHA-256 hash match) or client IP match.
 * **Lock Down `/control` and `/stat`**: Restrict `/control` and `/stat` to internal/admin networks (`allow 127.0.0.1; deny all;`) or strong authentication — never expose `rtmp_control all;` publicly.
-* **Restrict CORS Origins**: `webrtc_cors on;` emits `Access-Control-Allow-Origin: *` for convenience. For restricted deployments, set `webrtc_cors off;` and emit an explicit `Access-Control-Allow-Origin` header matching your trusted origin(s).
+* **Restrict CORS Origins**: `webrtc_cors_origin` defaults to `*` for convenience. For restricted production deployments, set `webrtc_cors_origin https://app.example.com;` (or `webrtc_cors off;`).
 * **Firewall UDP Ports**: Only open `webrtc_udp_port` (through `webrtc_udp_port + worker_processes - 1`) for UDP traffic, and set `webrtc_candidate_ip` explicitly to your server's public IP when behind 1:1 NAT.
