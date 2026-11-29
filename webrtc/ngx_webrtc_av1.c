@@ -353,60 +353,19 @@ ngx_webrtc_av1_packetize_flv(const u_char *flv_body, size_t len,
 
 /* ===== Depacketizer (AOM AV1 RTP -> Enhanced FLV av01) ===== */
 
-static ngx_int_t
-ngx_webrtc_av1_buf_grow(ngx_pool_t *pool, u_char **buf, size_t *cap,
-    size_t used, size_t need)
-{
-    size_t   new_cap;
-    u_char  *nbuf;
-
-    if (need <= *cap) {
-        return NGX_OK;
-    }
-    if (need > NGX_WEBRTC_AV1_FRAME_BUF || pool == NULL) {
-        return NGX_ERROR;
-    }
-
-    new_cap = *cap ? *cap : NGX_WEBRTC_AV1_INIT_BUF;
-    while (new_cap < need) {
-        if (new_cap >= NGX_WEBRTC_AV1_FRAME_BUF / 2) {
-            new_cap = NGX_WEBRTC_AV1_FRAME_BUF;
-            break;
-        }
-        new_cap <<= 1;
-    }
-
-    nbuf = ngx_palloc(pool, new_cap);
-    if (nbuf == NULL) {
-        return NGX_ERROR;
-    }
-    if (used > 0 && *buf != NULL) {
-        ngx_memcpy(nbuf, *buf, used);
-    }
-    if (*buf != NULL) {
-        ngx_pfree(pool, *buf);
-    }
-
-    *buf = nbuf;
-    *cap = new_cap;
-    return NGX_OK;
-}
-
-
 ngx_int_t
 ngx_webrtc_av1_depack_init(ngx_webrtc_av1_depacketizer_t *dp,
     ngx_pool_t *pool)
 {
     ngx_memzero(dp, sizeof(ngx_webrtc_av1_depacketizer_t));
-    dp->pool = pool;
 
-    dp->tu_cap = NGX_WEBRTC_AV1_INIT_BUF;
+    dp->tu_cap = NGX_WEBRTC_AV1_FRAME_BUF;
     dp->tu_buf = ngx_palloc(pool, dp->tu_cap);
     if (dp->tu_buf == NULL) {
         return NGX_ERROR;
     }
 
-    dp->frag_cap = NGX_WEBRTC_AV1_INIT_BUF;
+    dp->frag_cap = NGX_WEBRTC_AV1_FRAME_BUF;
     dp->frag_buf = ngx_palloc(pool, dp->frag_cap);
     if (dp->frag_buf == NULL) {
         return NGX_ERROR;
@@ -585,12 +544,7 @@ ngx_webrtc_av1_depack_append_obu(ngx_webrtc_av1_depacketizer_t *dp,
         }
     }
 
-    if (total > NGX_WEBRTC_AV1_FRAME_BUF ||
-        dp->tu_len > NGX_WEBRTC_AV1_FRAME_BUF - total ||
-        ngx_webrtc_av1_buf_grow(dp->pool, &dp->tu_buf, &dp->tu_cap,
-                                dp->tu_len, dp->tu_len + total)
-            != NGX_OK)
-    {
+    if (dp->tu_len + total > dp->tu_cap) {
         return;
     }
 
@@ -666,12 +620,7 @@ ngx_webrtc_av1_depack_rtp(ngx_webrtc_av1_depacketizer_t *dp,
         if (elem_idx == 0 && z) {
             /* Continuation of fragmented OBU from previous RTP packet */
             if (dp->frag_active) {
-                if (elen <= NGX_WEBRTC_AV1_FRAME_BUF - dp->frag_len &&
-                    ngx_webrtc_av1_buf_grow(dp->pool, &dp->frag_buf,
-                                            &dp->frag_cap, dp->frag_len,
-                                            dp->frag_len + elen)
-                        == NGX_OK)
-                {
+                if (dp->frag_len + elen <= dp->frag_cap) {
                     ngx_memcpy(dp->frag_buf + dp->frag_len, pl + off, elen);
                     dp->frag_len += elen;
                 } else {
@@ -688,11 +637,7 @@ ngx_webrtc_av1_depack_rtp(ngx_webrtc_av1_depacketizer_t *dp,
             }
         } else if (is_last_elem && y) {
             /* Start of a new fragmented OBU that continues in next RTP packet */
-            if (elen <= NGX_WEBRTC_AV1_FRAME_BUF &&
-                ngx_webrtc_av1_buf_grow(dp->pool, &dp->frag_buf,
-                                        &dp->frag_cap, 0, elen)
-                    == NGX_OK)
-            {
+            if (elen <= dp->frag_cap) {
                 ngx_memcpy(dp->frag_buf, pl + off, elen);
                 dp->frag_len = elen;
                 dp->frag_active = 1;

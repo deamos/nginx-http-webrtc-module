@@ -449,11 +449,8 @@ ngx_http_webrtc_req_cleanup(void *data)
 {
     ngx_http_webrtc_req_ctx_t  *ctx = data;
 
-    if (ctx->ws) {
-        if (ctx->ws->pending_r) {
-            ctx->ws->pending_r = NULL;
-        }
-        ctx->ws->offer = NULL;
+    if (ctx->ws && ctx->ws->pending_r) {
+        ctx->ws->pending_r = NULL;
     }
 }
 
@@ -461,26 +458,20 @@ ngx_http_webrtc_req_cleanup(void *data)
 void
 ngx_http_webrtc_finish_request(ngx_webrtc_session_t *ws, ngx_int_t rc)
 {
-    ngx_http_request_t         *r = ws->pending_r;
-    ngx_http_webrtc_req_ctx_t  *ctx;
-    ngx_str_t                   sdp_answer;
-    u_char                     *loc, *etag;
-    size_t                      loc_len, etag_len;
-    ngx_int_t                   hrc;
+    ngx_http_request_t  *r = ws->pending_r;
+    ngx_str_t            sdp_answer;
+    u_char              *loc, *etag;
+    size_t               loc_len, etag_len;
+    ngx_int_t            hrc;
 
     if (r == NULL) {
         return;
     }
     ws->pending_r = NULL;
-    ctx = ngx_http_get_module_ctx(r, ngx_http_webrtc_module);
-    if (ctx) {
-        ctx->ws = NULL;
-    }
 
     if (rc == NGX_AGAIN && ws->redirect_passthrough &&
         ws->s->webrtc_redirect_url.len > 0)
     {
-        ws->offer = NULL;
         /* External HTTP/HTTPS redirect from on_publish/on_play -> 307 Temporary Redirect */
         ngx_http_webrtc_add_header(r, "Location",
             ws->s->webrtc_redirect_url.data,
@@ -492,7 +483,6 @@ ngx_http_webrtc_finish_request(ngx_webrtc_session_t *ws, ngx_int_t rc)
     }
 
     if (rc != NGX_OK) {
-        ws->offer = NULL;
         if (ws->codec_mismatch) {
             hrc = ngx_http_webrtc_send_simple(r, 406,
                 ws->http_cors, &ws->http_cors_origin, "text/plain",

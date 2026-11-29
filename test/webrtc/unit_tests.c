@@ -18,10 +18,6 @@
 #include "ngx_webrtc_h264.h"
 #include "ngx_webrtc_h265.h"
 #include "ngx_webrtc_av1.h"
-#include "ngx_webrtc_transcode.h"
-#if (NGX_WEBRTC_HAVE_TRANSCODE)
-#include <opus/opus.h>
-#endif
 
 typedef struct {
     u_char  pkts[16][2048];
@@ -153,42 +149,6 @@ test_av1_rtp_emit(void *ctx, const u_char *payload, size_t payload_len,
     return NGX_OK;
 }
 
-
-#if (NGX_WEBRTC_HAVE_TRANSCODE)
-typedef struct {
-    ngx_uint_t  seq_hdrs;
-    ngx_uint_t  frames;
-    uint32_t    min_dts;
-    uint32_t    max_dts;
-    uint32_t    last_dts;
-    ngx_flag_t  dts_set;
-} aac_test_ctx_t;
-
-static ngx_int_t
-test_aac_emit(void *ctx, const u_char *flv_body, size_t flv_len,
-    uint32_t dts_ms, ngx_flag_t is_seq_hdr)
-{
-    aac_test_ctx_t  *ac = ctx;
-
-    assert(flv_len >= 2 && flv_body[0] == 0xaf);
-    /* Must never wrap negative priming PTS to ~4294967275 ms */
-    assert(dts_ms < 60000);
-    if (is_seq_hdr) {
-        ac->seq_hdrs++;
-    } else {
-        ac->frames++;
-        if (!ac->dts_set || dts_ms < ac->min_dts) {
-            ac->min_dts = dts_ms;
-        }
-        if (!ac->dts_set || dts_ms > ac->max_dts) {
-            ac->max_dts = dts_ms;
-        }
-        ac->last_dts = dts_ms;
-        ac->dts_set = 1;
-    }
-    return NGX_OK;
-}
-#endif
 
 int
 main(void)
@@ -787,142 +747,6 @@ main(void)
 
         printf("[PASS] RFC 5389 STUN Binding Request/Response, XOR/legacy mapped addr & malformed rejections\n");
     }
-
-    /* 9. Zero-copy NACK ring buffer: power-of-2 rounding, wraparound & eviction */
-    {
-        ngx_webrtc_nack_buf_t    nb;
-        ngx_webrtc_nack_slot_t  *slot;
-        ngx_webrtc_rtp_pkt_t     parsed;
-        u_char                   payload[32];
-        u_char                   oversized[NGX_WEBRTC_RTP_MAX_PACKET];
-        size_t                   i;
-
-        for (i = 0; i < sizeof(payload); i++) {
-            payload[i] = (u_char) (0x30 + i);
-        }
-        ngx_memzero(oversized, sizeof(oversized));
-
-        /* Non-power-of-2 capacity (300) must round up to 512 (mask=511) */
-        assert(ngx_webrtc_nack_buf_init(&nb, pool, 300) == NGX_OK);
-        assert(nb.capacity == 512 && nb.mask == 511);
-
-        /* Store across uint16_t wraparound */
-        for (i = 0; i < 4; i++) {
-            uint16_t  s = (uint16_t) (65534 + i);
-            payload[0] = (u_char) i;
-            ngx_webrtc_nack_buf_store_rtp(&nb, (uint8_t) (i & 1), s,
-                                          90000 + (uint32_t) i * 3000,
-                                          payload, sizeof(payload));
-        }
-
-        for (i = 0; i < 4; i++) {
-            uint16_t  s = (uint16_t) (65534 + i);
-            slot = ngx_webrtc_nack_buf_get(&nb, s);
-            assert(slot != NULL && slot->len == 12 + sizeof(payload));
-            assert(ngx_webrtc_rtp_parse(slot->data, slot->len, &parsed) == NGX_OK);
-            assert(parsed.seq == s && parsed.marker == (i & 1));
-            assert(parsed.ts == 90000 + (uint32_t) i * 3000);
-            assert(parsed.payload_len == sizeof(payload) && parsed.payload[0] == (u_char) i);
-        }
-
-        /* Overwriting slot (65534 + 512 = 510) must evict 65534 cleanly */
-        payload[0] = 0xEE;
-        ngx_webrtc_nack_buf_store_rtp(&nb, 1, (uint16_t) (65534 + 512), 123456,
-                                      payload, sizeof(payload));
-        assert(ngx_webrtc_nack_buf_get(&nb, 65534) == NULL);
-        slot = ngx_webrtc_nack_buf_get(&nb, (uint16_t) (65534 + 512));
-        assert(slot != NULL && slot->data[12] == 0xEE);
-
-        /* Oversized payload must be safely ignored */
-        ngx_webrtc_nack_buf_store_rtp(&nb, 0, 100, 999, oversized, sizeof(oversized));
-        assert(ngx_webrtc_nack_buf_get(&nb, 100) == NULL);
-
-        printf("[PASS] Zero-copy NACK ring buffer (pow2 bitmask, seq wraparound, eviction & bounds)\n");
-    }
-
-    /* 10. Grow-on-demand depacketizer buffers (64KB -> 128KB with ngx_pfree) */
-    {
-        /* 75KB H.264 IDR frame forces both fua_buf and au_buf to grow past 64KB */
-        u_char  avcc_hdr[] = {
-            0x17, 0x00, 0x00, 0x00, 0x00,
-            0x01, 0x42, 0xe0, 0x1f, 0xff,
-            0xe1, 0x00, 0x05, 0x67, 0x42, 0xe0, 0x1f, 0x99,
-            0x01, 0x00, 0x04, 0x68, 0xce, 0x3c, 0x80
-        };
-        ngx_webrtc_h264_config_t        cfg;
-        ngx_webrtc_h264_depacketizer_t  dp;
-        h264_roundtrip_ctx_t            rt;
-        static u_char                   big_flv[5 + 4 + 75000];
-        size_t                          i;
-
-        assert(ngx_webrtc_h264_parse_avcc(avcc_hdr, sizeof(avcc_hdr), &cfg) == NGX_OK);
-        assert(ngx_webrtc_h264_depack_init(&dp, pool) == NGX_OK);
-        assert(dp.au_cap == NGX_WEBRTC_H264_INIT_BUF && dp.fua_cap == NGX_WEBRTC_H264_INIT_BUF);
-
-        big_flv[0] = 0x17; big_flv[1] = 0x01;
-        big_flv[2] = 0; big_flv[3] = 0; big_flv[4] = 0;
-        big_flv[5] = 0; big_flv[6] = (75000 >> 16) & 0xff;
-        big_flv[7] = (75000 >> 8) & 0xff; big_flv[8] = 75000 & 0xff;
-        big_flv[9] = 0x65;
-        for (i = 1; i < 75000; i++) {
-            big_flv[9 + i] = (u_char) (i & 0xff);
-        }
-
-        ngx_memzero(&rt, sizeof(rt));
-        rt.dp = &dp;
-        assert(ngx_webrtc_h264_packetize_flv(big_flv, sizeof(big_flv), 5000,
-                                             &cfg, NULL, test_rtp_emit, &rt) == NGX_OK);
-        assert(rt.flv_frames == 1);
-        assert(rt.last_flv_len == 5 + 9 + 8 + 4 + 75000);
-        assert(dp.au_cap == 131072 && dp.fua_cap == 131072);
-        printf("[PASS] Grow-on-demand depacketizer buffers (64KB -> 128KB, zero leak)\n");
-    }
-
-#if (NGX_WEBRTC_HAVE_TRANSCODE)
-    /* 11. Opus->AAC priming PTS non-underflow & DTX gap resync */
-    {
-        ngx_webrtc_opus_to_aac_t  *tc;
-        OpusEncoder               *oenc;
-        aac_test_ctx_t             ac;
-        int16_t                    pcm[960 * 2];
-        u_char                     opus_pkt[256];
-        int                        oerr = 0, olen;
-        ngx_uint_t                 i;
-        uint32_t                   rtp_ts = 48000;
-
-        ngx_memzero(pcm, sizeof(pcm));
-        oenc = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &oerr);
-        assert(oenc != NULL && oerr == OPUS_OK);
-        olen = opus_encode(oenc, pcm, 960, opus_pkt, sizeof(opus_pkt));
-        assert(olen > 0);
-
-        tc = ngx_webrtc_opus_to_aac_create(&log);
-        assert(tc != NULL);
-        ngx_memzero(&ac, sizeof(ac));
-
-        /* Send 10 continuous 20ms packets -> verifies priming PTS clamped >= 0 */
-        for (i = 0; i < 10; i++) {
-            assert(ngx_webrtc_opus_to_aac_process(tc, opus_pkt, (size_t) olen,
-                       rtp_ts, test_aac_emit, &ac) == NGX_OK);
-            rtp_ts += 960;
-        }
-        assert(ac.seq_hdrs == 1 && ac.frames >= 5);
-        assert(ac.min_dts == 0 && ac.max_dts < 500);
-
-        /* Simulate 2-second Opus DTX silence gap (96000 samples @ 48kHz) */
-        rtp_ts += 96000;
-        for (i = 0; i < 5; i++) {
-            assert(ngx_webrtc_opus_to_aac_process(tc, opus_pkt, (size_t) olen,
-                       rtp_ts, test_aac_emit, &ac) == NGX_OK);
-            rtp_ts += 960;
-        }
-        assert(ac.last_dts >= 2000 && ac.last_dts < 2500);
-
-        ngx_webrtc_opus_to_aac_destroy(tc);
-        opus_encoder_destroy(oenc);
-        printf("[PASS] Opus->AAC priming PTS clamp & 2s DTX gap resync\n");
-    }
-#endif
 
     ngx_webrtc_srtp_global_shutdown();
     ngx_destroy_pool(pool);

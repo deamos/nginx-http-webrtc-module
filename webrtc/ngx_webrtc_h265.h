@@ -14,7 +14,6 @@
 #define NGX_WEBRTC_H265_MAX_VPS      256
 #define NGX_WEBRTC_H265_MAX_SPS      512
 #define NGX_WEBRTC_H265_MAX_PPS      256
-#define NGX_WEBRTC_H265_INIT_BUF     (64 * 1024)
 #define NGX_WEBRTC_H265_FRAME_BUF    (1024 * 1024)
 
 /* HEVC NAL unit types (ITU-T H.265 Table 7-1) */
@@ -39,7 +38,6 @@ typedef struct {
 } ngx_webrtc_h265_config_t;
 
 typedef struct {
-    ngx_pool_t *pool;
     u_char    vps[NGX_WEBRTC_H265_MAX_VPS];
     size_t    vps_len;
     u_char    sps[NGX_WEBRTC_H265_MAX_SPS];
