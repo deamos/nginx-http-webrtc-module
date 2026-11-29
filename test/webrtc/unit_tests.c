@@ -18,6 +18,10 @@
 #include "ngx_webrtc_h264.h"
 #include "ngx_webrtc_h265.h"
 #include "ngx_webrtc_av1.h"
+#include "ngx_webrtc_transcode.h"
+#if (NGX_WEBRTC_HAVE_TRANSCODE)
+#include <opus/opus.h>
+#endif
 
 typedef struct {
     u_char  pkts[16][2048];
@@ -149,6 +153,42 @@ test_av1_rtp_emit(void *ctx, const u_char *payload, size_t payload_len,
     return NGX_OK;
 }
 
+
+#if (NGX_WEBRTC_HAVE_TRANSCODE)
+typedef struct {
+    ngx_uint_t  seq_hdrs;
+    ngx_uint_t  frames;
+    uint32_t    min_dts;
+    uint32_t    max_dts;
+    uint32_t    last_dts;
+    ngx_flag_t  dts_set;
+} aac_test_ctx_t;
+
+static ngx_int_t
+test_aac_emit(void *ctx, const u_char *flv_body, size_t flv_len,
+    uint32_t dts_ms, ngx_flag_t is_seq_hdr)
+{
+    aac_test_ctx_t  *ac = ctx;
+
+    assert(flv_len >= 2 && flv_body[0] == 0xaf);
+    /* Must never wrap negative priming PTS to ~4294967275 ms */
+    assert(dts_ms < 60000);
+    if (is_seq_hdr) {
+        ac->seq_hdrs++;
+    } else {
+        ac->frames++;
+        if (!ac->dts_set || dts_ms < ac->min_dts) {
+            ac->min_dts = dts_ms;
+        }
+        if (!ac->dts_set || dts_ms > ac->max_dts) {
+            ac->max_dts = dts_ms;
+        }
+        ac->last_dts = dts_ms;
+        ac->dts_set = 1;
+    }
+    return NGX_OK;
+}
+#endif
 
 int
 main(void)
@@ -837,6 +877,52 @@ main(void)
         assert(dp.au_cap == 131072 && dp.fua_cap == 131072);
         printf("[PASS] Grow-on-demand depacketizer buffers (64KB -> 128KB, zero leak)\n");
     }
+
+#if (NGX_WEBRTC_HAVE_TRANSCODE)
+    /* 11. Opus->AAC priming PTS non-underflow & DTX gap resync */
+    {
+        ngx_webrtc_opus_to_aac_t  *tc;
+        OpusEncoder               *oenc;
+        aac_test_ctx_t             ac;
+        int16_t                    pcm[960 * 2];
+        u_char                     opus_pkt[256];
+        int                        oerr = 0, olen;
+        ngx_uint_t                 i;
+        uint32_t                   rtp_ts = 48000;
+
+        ngx_memzero(pcm, sizeof(pcm));
+        oenc = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &oerr);
+        assert(oenc != NULL && oerr == OPUS_OK);
+        olen = opus_encode(oenc, pcm, 960, opus_pkt, sizeof(opus_pkt));
+        assert(olen > 0);
+
+        tc = ngx_webrtc_opus_to_aac_create(&log);
+        assert(tc != NULL);
+        ngx_memzero(&ac, sizeof(ac));
+
+        /* Send 10 continuous 20ms packets -> verifies priming PTS clamped >= 0 */
+        for (i = 0; i < 10; i++) {
+            assert(ngx_webrtc_opus_to_aac_process(tc, opus_pkt, (size_t) olen,
+                       rtp_ts, test_aac_emit, &ac) == NGX_OK);
+            rtp_ts += 960;
+        }
+        assert(ac.seq_hdrs == 1 && ac.frames >= 5);
+        assert(ac.min_dts == 0 && ac.max_dts < 500);
+
+        /* Simulate 2-second Opus DTX silence gap (96000 samples @ 48kHz) */
+        rtp_ts += 96000;
+        for (i = 0; i < 5; i++) {
+            assert(ngx_webrtc_opus_to_aac_process(tc, opus_pkt, (size_t) olen,
+                       rtp_ts, test_aac_emit, &ac) == NGX_OK);
+            rtp_ts += 960;
+        }
+        assert(ac.last_dts >= 2000 && ac.last_dts < 2500);
+
+        ngx_webrtc_opus_to_aac_destroy(tc);
+        opus_encoder_destroy(oenc);
+        printf("[PASS] Opus->AAC priming PTS clamp & 2s DTX gap resync\n");
+    }
+#endif
 
     ngx_webrtc_srtp_global_shutdown();
     ngx_destroy_pool(pool);

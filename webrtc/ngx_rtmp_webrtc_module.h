@@ -164,6 +164,12 @@ struct ngx_webrtc_session_s {
     ngx_webrtc_opus_to_aac_t       *opus_to_aac;
     ngx_flag_t                      opus_to_aac_tried;
     ngx_flag_t                      meta_sent;
+    ngx_msec_t                      media_start_msec;
+    ngx_flag_t                      media_start_set;
+    uint32_t                        video_ts_offset_ms;
+    ngx_flag_t                      video_ts_offset_set;
+    uint32_t                        audio_ts_offset_ms;
+    ngx_flag_t                      audio_ts_offset_set;
     ngx_flag_t                      audio_transcode;
     ngx_flag_t                      wait_key;
     ngx_uint_t                      bframe_mode;
