@@ -1683,6 +1683,18 @@ ngx_rtmp_webrtc_flv_avc_cb(void *ctx, const u_char *flv_body, size_t flv_len,
     ngx_webrtc_session_t  *ws = ctx;
     ngx_int_t              rc;
 
+    if (!ws->media_start_set) {
+        ws->media_start_msec = ngx_current_msec;
+        ws->media_start_set = 1;
+    }
+    if (!ws->video_ts_offset_set) {
+        int64_t  elapsed = (int64_t) (ngx_current_msec - ws->media_start_msec);
+        ws->video_ts_offset_ms = (elapsed > (int64_t) dts_ms)
+            ? (uint32_t) (elapsed - (int64_t) dts_ms) : 0;
+        ws->video_ts_offset_set = 1;
+    }
+    dts_ms += ws->video_ts_offset_ms;
+
     if (!is_seq_hdr && flv_len >= 2 &&
         (flv_body[0] == 0x17 ||
          ((flv_body[0] & NGX_RTMP_VIDEO_EX_HEADER_BIT) &&
@@ -1711,6 +1723,18 @@ ngx_rtmp_webrtc_flv_aac_cb(void *ctx, const u_char *flv_body, size_t flv_len,
     uint32_t dts_ms, ngx_flag_t is_seq_hdr)
 {
     ngx_webrtc_session_t  *ws = ctx;
+
+    if (!ws->media_start_set) {
+        ws->media_start_msec = ngx_current_msec;
+        ws->media_start_set = 1;
+    }
+    if (!ws->audio_ts_offset_set) {
+        int64_t  elapsed = (int64_t) (ngx_current_msec - ws->media_start_msec);
+        ws->audio_ts_offset_ms = (elapsed > (int64_t) dts_ms)
+            ? (uint32_t) (elapsed - (int64_t) dts_ms) : 0;
+        ws->audio_ts_offset_set = 1;
+    }
+    dts_ms += ws->audio_ts_offset_ms;
 
     return ngx_rtmp_webrtc_inject_rtmp_msg(ws->s, NGX_RTMP_MSG_AUDIO,
                                            dts_ms, flv_body, flv_len);
