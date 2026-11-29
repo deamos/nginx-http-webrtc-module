@@ -49,6 +49,8 @@ typedef struct {
 typedef struct {
     ngx_flag_t                 webrtc;
     ngx_flag_t                 audio_transcode;
+    ngx_uint_t                 opus_complexity;
+    ngx_uint_t                 opus_bitrate;
     ngx_uint_t                 bframe_mode;
     ngx_flag_t                 wait_key;
     ngx_flag_t                 gop_cache;

@@ -12,6 +12,7 @@
 
 #define NGX_WEBRTC_H264_MAX_SPS      256
 #define NGX_WEBRTC_H264_MAX_PPS      256
+#define NGX_WEBRTC_H264_INIT_BUF     (64 * 1024)
 #define NGX_WEBRTC_H264_FRAME_BUF    (1024 * 1024)
 
 typedef struct {
@@ -42,6 +43,7 @@ typedef ngx_int_t (*ngx_webrtc_flv_avc_emit_pt)(void *ctx,
     uint32_t dts_ms, ngx_flag_t is_seq_hdr);
 
 typedef struct {
+    ngx_pool_t  *pool;
     u_char       sps[NGX_WEBRTC_H264_MAX_SPS];
     size_t       sps_len;
     u_char       pps[NGX_WEBRTC_H264_MAX_PPS];

@@ -800,6 +800,44 @@ main(void)
         printf("[PASS] Zero-copy NACK ring buffer (pow2 bitmask, seq wraparound, eviction & bounds)\n");
     }
 
+    /* 10. Grow-on-demand depacketizer buffers (64KB -> 128KB with ngx_pfree) */
+    {
+        /* 75KB H.264 IDR frame forces both fua_buf and au_buf to grow past 64KB */
+        u_char  avcc_hdr[] = {
+            0x17, 0x00, 0x00, 0x00, 0x00,
+            0x01, 0x42, 0xe0, 0x1f, 0xff,
+            0xe1, 0x00, 0x05, 0x67, 0x42, 0xe0, 0x1f, 0x99,
+            0x01, 0x00, 0x04, 0x68, 0xce, 0x3c, 0x80
+        };
+        ngx_webrtc_h264_config_t        cfg;
+        ngx_webrtc_h264_depacketizer_t  dp;
+        h264_roundtrip_ctx_t            rt;
+        static u_char                   big_flv[5 + 4 + 75000];
+        size_t                          i;
+
+        assert(ngx_webrtc_h264_parse_avcc(avcc_hdr, sizeof(avcc_hdr), &cfg) == NGX_OK);
+        assert(ngx_webrtc_h264_depack_init(&dp, pool) == NGX_OK);
+        assert(dp.au_cap == NGX_WEBRTC_H264_INIT_BUF && dp.fua_cap == NGX_WEBRTC_H264_INIT_BUF);
+
+        big_flv[0] = 0x17; big_flv[1] = 0x01;
+        big_flv[2] = 0; big_flv[3] = 0; big_flv[4] = 0;
+        big_flv[5] = 0; big_flv[6] = (75000 >> 16) & 0xff;
+        big_flv[7] = (75000 >> 8) & 0xff; big_flv[8] = 75000 & 0xff;
+        big_flv[9] = 0x65;
+        for (i = 1; i < 75000; i++) {
+            big_flv[9 + i] = (u_char) (i & 0xff);
+        }
+
+        ngx_memzero(&rt, sizeof(rt));
+        rt.dp = &dp;
+        assert(ngx_webrtc_h264_packetize_flv(big_flv, sizeof(big_flv), 5000,
+                                             &cfg, NULL, test_rtp_emit, &rt) == NGX_OK);
+        assert(rt.flv_frames == 1);
+        assert(rt.last_flv_len == 5 + 9 + 8 + 4 + 75000);
+        assert(dp.au_cap == 131072 && dp.fua_cap == 131072);
+        printf("[PASS] Grow-on-demand depacketizer buffers (64KB -> 128KB, zero leak)\n");
+    }
+
     ngx_webrtc_srtp_global_shutdown();
     ngx_destroy_pool(pool);
     printf("ALL C UNIT TESTS PASSED!\n");

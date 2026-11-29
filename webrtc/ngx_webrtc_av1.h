@@ -12,6 +12,7 @@
 #include "ngx_webrtc_h264.h"
 
 #define NGX_WEBRTC_AV1_MAX_SEQ_HDR   512
+#define NGX_WEBRTC_AV1_INIT_BUF      (64 * 1024)
 #define NGX_WEBRTC_AV1_FRAME_BUF     (1024 * 1024)
 
 /* AV1 OBU types */
@@ -30,6 +31,7 @@ typedef struct {
 } ngx_webrtc_av1_config_t;
 
 typedef struct {
+    ngx_pool_t *pool;
     u_char    seq_hdr[NGX_WEBRTC_AV1_MAX_SEQ_HDR];
     size_t    seq_hdr_len; /* OBU with obu_has_size_field=1 + leb128 size */
     u_char    seq_hdr_raw[NGX_WEBRTC_AV1_MAX_SEQ_HDR];
