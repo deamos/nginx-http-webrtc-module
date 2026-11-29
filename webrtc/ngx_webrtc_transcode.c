@@ -55,7 +55,7 @@ struct ngx_webrtc_opus_to_aac_s {
 
 ngx_webrtc_aac_to_opus_t *
 ngx_webrtc_aac_to_opus_create(const u_char *asc, size_t asc_len,
-    ngx_log_t *log)
+    ngx_uint_t opus_complexity, ngx_uint_t opus_bitrate, ngx_log_t *log)
 {
     ngx_webrtc_aac_to_opus_t  *tc;
     const AVCodec             *codec;
@@ -108,7 +108,15 @@ ngx_webrtc_aac_to_opus_create(const u_char *asc, size_t asc_len,
         goto failed;
     }
 
-    opus_encoder_ctl(tc->enc, OPUS_SET_BITRATE(96000));
+    if (opus_complexity > 10) {
+        opus_complexity = 5;
+    }
+    if (opus_bitrate < 6000 || opus_bitrate > 510000) {
+        opus_bitrate = 96000;
+    }
+
+    opus_encoder_ctl(tc->enc, OPUS_SET_BITRATE((opus_int32) opus_bitrate));
+    opus_encoder_ctl(tc->enc, OPUS_SET_COMPLEXITY((opus_int32) opus_complexity));
     opus_encoder_ctl(tc->enc, OPUS_SET_INBAND_FEC(1));
 
     return tc;
@@ -509,7 +517,7 @@ ngx_webrtc_opus_to_aac_process(ngx_webrtc_opus_to_aac_t *tc,
 
 ngx_webrtc_aac_to_opus_t *
 ngx_webrtc_aac_to_opus_create(const u_char *asc, size_t asc_len,
-    ngx_log_t *log)
+    ngx_uint_t opus_complexity, ngx_uint_t opus_bitrate, ngx_log_t *log)
 {
     ngx_log_error(NGX_LOG_WARN, log, 0,
         "webrtc transcode: compiled without libopus/libavcodec; "

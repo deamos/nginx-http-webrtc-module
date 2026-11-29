@@ -238,6 +238,8 @@ Callbacks receive `flashver=webrtc-whip 1.0` (WHIP) or `flashver=webrtc-whep 1.0
 | `webrtc_nack_buffer_size <n>;` | `rtmp` | `512` | Shared per-publisher RTP packet ring buffer size for NACK retransmission. |
 | `webrtc_max_sessions <n>;` | `rtmp` | `256` | Maximum concurrent WebRTC sessions per worker (`0` = unlimited). |
 | `webrtc_audio_transcode on\|off;` | `rtmp`, `server`, `application` | `on` | Enable shared per-stream bidirectional `AAC <-> Opus` transcoding. |
+| `webrtc_opus_complexity <0-10>;` | `rtmp`, `server`, `application` | `5` | `libopus` encoder complexity (`0` = fastest/lowest CPU, `10` = highest quality) used for RTMP `AAC -> Opus` transcoding. Lowering from `libopus`'s default `10` to `5` saves ~40–60% Opus encoding CPU with virtually identical live-streaming audio quality. |
+| `webrtc_opus_bitrate <bps>;` | `rtmp`, `server`, `application` | `96000` | Target Opus encoder bitrate in bits per second (`6000`–`510000`) for RTMP `AAC -> Opus` transcoding. |
 | `webrtc_bframe_mode warn\|pass\|drop;` | `rtmp`, `server`, `application` | `warn` | Handling of RTMP H.264 / H.265 B-frames (`CompositionTime != 0`). |
 | `webrtc_wait_key on\|off;` | `rtmp`, `server`, `application` | `on` | Wait for an IDR keyframe before sending video to newly joined WHEP viewers. |
 | `webrtc_keyframe_interval <time>;` | `rtmp`, `server`, `application` | `2s` | Interval for sending compound RTCP `RR + PLI` keyframe requests to WHIP publishers (ensures smooth HLS segments, recording, and quick viewer joins). |
@@ -375,6 +377,8 @@ rtmp {
             # Enable WebRTC ingest & egress
             webrtc on;
             webrtc_audio_transcode on;
+            webrtc_opus_complexity 5;
+            webrtc_opus_bitrate 96000;
             webrtc_bframe_mode warn;
             webrtc_wait_key on;
             webrtc_keyframe_interval 2s;

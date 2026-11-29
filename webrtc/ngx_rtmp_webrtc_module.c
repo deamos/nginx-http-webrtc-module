@@ -220,6 +220,20 @@ static ngx_command_t  ngx_rtmp_webrtc_commands[] = {
       offsetof(ngx_rtmp_webrtc_app_conf_t, audio_transcode),
       NULL },
 
+    { ngx_string("webrtc_opus_complexity"),
+      NGX_RTMP_MAIN_CONF|NGX_RTMP_SRV_CONF|NGX_RTMP_APP_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_num_slot,
+      NGX_RTMP_APP_CONF_OFFSET,
+      offsetof(ngx_rtmp_webrtc_app_conf_t, opus_complexity),
+      NULL },
+
+    { ngx_string("webrtc_opus_bitrate"),
+      NGX_RTMP_MAIN_CONF|NGX_RTMP_SRV_CONF|NGX_RTMP_APP_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_num_slot,
+      NGX_RTMP_APP_CONF_OFFSET,
+      offsetof(ngx_rtmp_webrtc_app_conf_t, opus_bitrate),
+      NULL },
+
     { ngx_string("webrtc_bframe_mode"),
       NGX_RTMP_MAIN_CONF|NGX_RTMP_SRV_CONF|NGX_RTMP_APP_CONF|NGX_CONF_TAKE1,
       ngx_conf_set_enum_slot,
@@ -555,6 +569,8 @@ ngx_rtmp_webrtc_create_app_conf(ngx_conf_t *cf)
 
     wacf->webrtc = NGX_CONF_UNSET;
     wacf->audio_transcode = NGX_CONF_UNSET;
+    wacf->opus_complexity = NGX_CONF_UNSET_UINT;
+    wacf->opus_bitrate = NGX_CONF_UNSET_UINT;
     wacf->bframe_mode = NGX_CONF_UNSET_UINT;
     wacf->wait_key = NGX_CONF_UNSET;
     wacf->gop_cache = NGX_CONF_UNSET;
@@ -573,12 +589,26 @@ ngx_rtmp_webrtc_merge_app_conf(ngx_conf_t *cf, void *parent, void *child)
 
     ngx_conf_merge_value(conf->webrtc, prev->webrtc, 0);
     ngx_conf_merge_value(conf->audio_transcode, prev->audio_transcode, 1);
+    ngx_conf_merge_uint_value(conf->opus_complexity, prev->opus_complexity, 5);
+    ngx_conf_merge_uint_value(conf->opus_bitrate, prev->opus_bitrate, 96000);
     ngx_conf_merge_uint_value(conf->bframe_mode, prev->bframe_mode,
                               NGX_WEBRTC_BFRAME_WARN);
     ngx_conf_merge_value(conf->wait_key, prev->wait_key, 1);
     ngx_conf_merge_value(conf->gop_cache, prev->gop_cache, 0);
     ngx_conf_merge_msec_value(conf->keyframe_interval, prev->keyframe_interval,
                               2000);
+
+    if (conf->opus_complexity > 10) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+            "webrtc_opus_complexity must be between 0 and 10");
+        return NGX_CONF_ERROR;
+    }
+
+    if (conf->opus_bitrate < 6000 || conf->opus_bitrate > 510000) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+            "webrtc_opus_bitrate must be between 6000 and 510000");
+        return NGX_CONF_ERROR;
+    }
 
     if (conf->webrtc) {
         wmcf = ngx_rtmp_conf_get_module_main_conf(cf, ngx_rtmp_webrtc_module);
@@ -2275,7 +2305,9 @@ ngx_rtmp_webrtc_broadcast_av(ngx_rtmp_session_t *pub_s,
                     ngx_webrtc_aac_to_opus_destroy(wctx->aac_to_opus);
                 }
                 wctx->aac_to_opus = ngx_webrtc_aac_to_opus_create(
-                    body + 2, body_len - 2, pub_s->connection->log);
+                    body + 2, body_len - 2,
+                    wacf->opus_complexity, wacf->opus_bitrate,
+                    pub_s->connection->log);
                 wctx->aac_init_tried = 1;
                 return 0;
             }
@@ -2289,7 +2321,9 @@ ngx_rtmp_webrtc_broadcast_av(ngx_rtmp_session_t *pub_s,
                 wctx->aac_init_tried = 1;
                 if (asc_len > 2) {
                     wctx->aac_to_opus = ngx_webrtc_aac_to_opus_create(
-                        asc_buf + 2, asc_len - 2, pub_s->connection->log);
+                        asc_buf + 2, asc_len - 2,
+                        wacf->opus_complexity, wacf->opus_bitrate,
+                        pub_s->connection->log);
                 }
             }
 

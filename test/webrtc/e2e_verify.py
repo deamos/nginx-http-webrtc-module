@@ -804,6 +804,8 @@ def run_stun_discovery_tests(label, ngx_bin, load_module_line, base_port):
             "    webrtc_stun_server stun:127.0.0.1;\n",
             "    webrtc_stun_refresh 0;\n",
             "    webrtc_candidate_ip localhost;\n",
+            "    webrtc_opus_complexity 0;\n    webrtc_opus_bitrate 64000;\n",
+            "    webrtc_opus_complexity 10;\n    webrtc_opus_bitrate 510000;\n",
         ]:
             wd = tempfile.mkdtemp(prefix="ngx_cfg_ok_")
             cp = write_minimal_webrtc_conf(wd, load_module_line, base_port + 30, base_port + 31, base_port + 32, valid_lines)
@@ -817,13 +819,16 @@ def run_stun_discovery_tests(label, ngx_bin, load_module_line, base_port):
             "    webrtc_stun_refresh 10ms;\n",
             "    webrtc_candidate_ip http://127.0.0.1;\n",
             "    webrtc_candidate_ip 127.0.0.1:8000;\n",
+            "    webrtc_opus_complexity 11;\n",
+            "    webrtc_opus_bitrate 1000;\n",
+            "    webrtc_opus_bitrate 600000;\n",
         ]:
             wd = tempfile.mkdtemp(prefix="ngx_cfg_bad_")
             cp = write_minimal_webrtc_conf(wd, load_module_line, base_port + 30, base_port + 31, base_port + 32, bad_lines)
             res = subprocess.run([ngx_bin, "-p", wd, "-c", cp, "-t"],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             assert res.returncode != 0, f"Expected nginx -t failure for: {bad_lines.strip()}"
-        print(f"  [PASS] {label} nginx -t config validation (valid/invalid STUN & candidate_ip)")
+        print(f"  [PASS] {label} nginx -t config validation (valid/invalid STUN, candidate_ip & Opus tuning)")
     finally:
         mock_stun.close()
 
