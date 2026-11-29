@@ -50,6 +50,7 @@ struct ngx_rtmp_live_stream_s {
     ngx_rtmp_live_stream_t             *next;
     ngx_rtmp_live_ctx_t                *ctx;
     ngx_rtmp_live_ctx_t                *pub_ctx;
+    void                               *webrtc_subs;
     ngx_rtmp_bandwidth_t                bw_in;
     ngx_rtmp_bandwidth_t                bw_in_audio;
     ngx_rtmp_bandwidth_t                bw_in_video;

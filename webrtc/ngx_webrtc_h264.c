@@ -237,19 +237,60 @@ ngx_webrtc_h264_packetize_flv(const u_char *flv_body, size_t len,
 
 /* ===== Depacketizer (RFC 6184 RTP -> FLV AVCC) ===== */
 
+static ngx_int_t
+ngx_webrtc_h264_buf_grow(ngx_pool_t *pool, u_char **buf, size_t *cap,
+    size_t used, size_t need)
+{
+    size_t   new_cap;
+    u_char  *nbuf;
+
+    if (need <= *cap) {
+        return NGX_OK;
+    }
+    if (need > NGX_WEBRTC_H264_FRAME_BUF || pool == NULL) {
+        return NGX_ERROR;
+    }
+
+    new_cap = *cap ? *cap : NGX_WEBRTC_H264_INIT_BUF;
+    while (new_cap < need) {
+        if (new_cap >= NGX_WEBRTC_H264_FRAME_BUF / 2) {
+            new_cap = NGX_WEBRTC_H264_FRAME_BUF;
+            break;
+        }
+        new_cap <<= 1;
+    }
+
+    nbuf = ngx_palloc(pool, new_cap);
+    if (nbuf == NULL) {
+        return NGX_ERROR;
+    }
+    if (used > 0 && *buf != NULL) {
+        ngx_memcpy(nbuf, *buf, used);
+    }
+    if (*buf != NULL) {
+        ngx_pfree(pool, *buf);
+    }
+
+    *buf = nbuf;
+    *cap = new_cap;
+    return NGX_OK;
+}
+
+
 ngx_int_t
 ngx_webrtc_h264_depack_init(ngx_webrtc_h264_depacketizer_t *dp,
     ngx_pool_t *pool)
 {
     ngx_memzero(dp, sizeof(ngx_webrtc_h264_depacketizer_t));
+    dp->pool = pool;
 
-    dp->au_cap = NGX_WEBRTC_H264_FRAME_BUF;
+    dp->au_cap = NGX_WEBRTC_H264_INIT_BUF;
     dp->au_buf = ngx_palloc(pool, dp->au_cap);
     if (dp->au_buf == NULL) {
         return NGX_ERROR;
     }
 
-    dp->fua_cap = NGX_WEBRTC_H264_FRAME_BUF;
+    dp->fua_cap = NGX_WEBRTC_H264_INIT_BUF;
     dp->fua_buf = ngx_palloc(pool, dp->fua_cap);
     if (dp->fua_buf == NULL) {
         return NGX_ERROR;
@@ -387,7 +428,12 @@ ngx_webrtc_h264_depack_append_nalu(ngx_webrtc_h264_depacketizer_t *dp,
         dp->au_is_idr = 1;
     }
 
-    if (dp->au_len + 4 + nalu_len > dp->au_cap) {
+    if (nalu_len > NGX_WEBRTC_H264_FRAME_BUF - 4 ||
+        dp->au_len > NGX_WEBRTC_H264_FRAME_BUF - 4 - nalu_len ||
+        ngx_webrtc_h264_buf_grow(dp->pool, &dp->au_buf, &dp->au_cap,
+                                 dp->au_len, dp->au_len + 4 + nalu_len)
+            != NGX_OK)
+    {
         return;
     }
 
@@ -469,7 +515,11 @@ ngx_webrtc_h264_depack_rtp(ngx_webrtc_h264_depacketizer_t *dp,
 
         if (dp->fua_active) {
             size_t  frag = plen - 2;
-            if (dp->fua_len + frag <= dp->fua_cap) {
+            if (frag <= NGX_WEBRTC_H264_FRAME_BUF - dp->fua_len &&
+                ngx_webrtc_h264_buf_grow(dp->pool, &dp->fua_buf, &dp->fua_cap,
+                                         dp->fua_len, dp->fua_len + frag)
+                    == NGX_OK)
+            {
                 ngx_memcpy(dp->fua_buf + dp->fua_len, pl + 2, frag);
                 dp->fua_len += frag;
             } else {

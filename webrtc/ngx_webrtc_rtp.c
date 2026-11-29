@@ -253,18 +253,31 @@ ngx_int_t
 ngx_webrtc_nack_buf_init(ngx_webrtc_nack_buf_t *nb,
     ngx_pool_t *pool, ngx_uint_t capacity)
 {
+    ngx_uint_t  cap;
+
     if (capacity == 0) {
         nb->slots = NULL;
         nb->capacity = 0;
+        nb->mask = 0;
         return NGX_OK;
     }
 
-    nb->slots = ngx_pcalloc(pool, sizeof(ngx_webrtc_nack_slot_t) * capacity);
+    if (capacity > 65536) {
+        capacity = 65536;
+    }
+
+    cap = 1;
+    while (cap < capacity) {
+        cap <<= 1;
+    }
+
+    nb->slots = ngx_pcalloc(pool, sizeof(ngx_webrtc_nack_slot_t) * cap);
     if (nb->slots == NULL) {
         return NGX_ERROR;
     }
 
-    nb->capacity = capacity;
+    nb->capacity = cap;
+    nb->mask = cap - 1;
     return NGX_OK;
 }
 
@@ -281,11 +294,31 @@ ngx_webrtc_nack_buf_store(ngx_webrtc_nack_buf_t *nb, uint16_t seq,
         return;
     }
 
-    slot = &nb->slots[seq % nb->capacity];
+    slot = &nb->slots[seq & nb->mask];
     slot->valid = 1;
     slot->seq = seq;
     slot->len = len;
     ngx_memcpy(slot->data, pkt, len);
+}
+
+
+void
+ngx_webrtc_nack_buf_store_rtp(ngx_webrtc_nack_buf_t *nb, uint8_t marker,
+    uint16_t seq, uint32_t rtp_ts, const u_char *payload, size_t payload_len)
+{
+    ngx_webrtc_nack_slot_t  *slot;
+
+    if (nb->slots == NULL || nb->capacity == 0 ||
+        payload_len + NGX_WEBRTC_RTP_HEADER_SIZE > NGX_WEBRTC_RTP_MAX_PACKET)
+    {
+        return;
+    }
+
+    slot = &nb->slots[seq & nb->mask];
+    slot->len = ngx_webrtc_rtp_build(slot->data, 0, marker, seq, rtp_ts, 0,
+                                     payload, payload_len);
+    slot->seq = seq;
+    slot->valid = 1;
 }
 
 
@@ -298,7 +331,7 @@ ngx_webrtc_nack_buf_get(ngx_webrtc_nack_buf_t *nb, uint16_t seq)
         return NULL;
     }
 
-    slot = &nb->slots[seq % nb->capacity];
+    slot = &nb->slots[seq & nb->mask];
     if (!slot->valid || slot->seq != seq) {
         return NULL;
     }

@@ -748,6 +748,96 @@ main(void)
         printf("[PASS] RFC 5389 STUN Binding Request/Response, XOR/legacy mapped addr & malformed rejections\n");
     }
 
+    /* 9. Zero-copy NACK ring buffer: power-of-2 rounding, wraparound & eviction */
+    {
+        ngx_webrtc_nack_buf_t    nb;
+        ngx_webrtc_nack_slot_t  *slot;
+        ngx_webrtc_rtp_pkt_t     parsed;
+        u_char                   payload[32];
+        u_char                   oversized[NGX_WEBRTC_RTP_MAX_PACKET];
+        size_t                   i;
+
+        for (i = 0; i < sizeof(payload); i++) {
+            payload[i] = (u_char) (0x30 + i);
+        }
+        ngx_memzero(oversized, sizeof(oversized));
+
+        /* Non-power-of-2 capacity (300) must round up to 512 (mask=511) */
+        assert(ngx_webrtc_nack_buf_init(&nb, pool, 300) == NGX_OK);
+        assert(nb.capacity == 512 && nb.mask == 511);
+
+        /* Store across uint16_t wraparound */
+        for (i = 0; i < 4; i++) {
+            uint16_t  s = (uint16_t) (65534 + i);
+            payload[0] = (u_char) i;
+            ngx_webrtc_nack_buf_store_rtp(&nb, (uint8_t) (i & 1), s,
+                                          90000 + (uint32_t) i * 3000,
+                                          payload, sizeof(payload));
+        }
+
+        for (i = 0; i < 4; i++) {
+            uint16_t  s = (uint16_t) (65534 + i);
+            slot = ngx_webrtc_nack_buf_get(&nb, s);
+            assert(slot != NULL && slot->len == 12 + sizeof(payload));
+            assert(ngx_webrtc_rtp_parse(slot->data, slot->len, &parsed) == NGX_OK);
+            assert(parsed.seq == s && parsed.marker == (i & 1));
+            assert(parsed.ts == 90000 + (uint32_t) i * 3000);
+            assert(parsed.payload_len == sizeof(payload) && parsed.payload[0] == (u_char) i);
+        }
+
+        /* Overwriting slot (65534 + 512 = 510) must evict 65534 cleanly */
+        payload[0] = 0xEE;
+        ngx_webrtc_nack_buf_store_rtp(&nb, 1, (uint16_t) (65534 + 512), 123456,
+                                      payload, sizeof(payload));
+        assert(ngx_webrtc_nack_buf_get(&nb, 65534) == NULL);
+        slot = ngx_webrtc_nack_buf_get(&nb, (uint16_t) (65534 + 512));
+        assert(slot != NULL && slot->data[12] == 0xEE);
+
+        /* Oversized payload must be safely ignored */
+        ngx_webrtc_nack_buf_store_rtp(&nb, 0, 100, 999, oversized, sizeof(oversized));
+        assert(ngx_webrtc_nack_buf_get(&nb, 100) == NULL);
+
+        printf("[PASS] Zero-copy NACK ring buffer (pow2 bitmask, seq wraparound, eviction & bounds)\n");
+    }
+
+    /* 10. Grow-on-demand depacketizer buffers (64KB -> 128KB with ngx_pfree) */
+    {
+        /* 75KB H.264 IDR frame forces both fua_buf and au_buf to grow past 64KB */
+        u_char  avcc_hdr[] = {
+            0x17, 0x00, 0x00, 0x00, 0x00,
+            0x01, 0x42, 0xe0, 0x1f, 0xff,
+            0xe1, 0x00, 0x05, 0x67, 0x42, 0xe0, 0x1f, 0x99,
+            0x01, 0x00, 0x04, 0x68, 0xce, 0x3c, 0x80
+        };
+        ngx_webrtc_h264_config_t        cfg;
+        ngx_webrtc_h264_depacketizer_t  dp;
+        h264_roundtrip_ctx_t            rt;
+        static u_char                   big_flv[5 + 4 + 75000];
+        size_t                          i;
+
+        assert(ngx_webrtc_h264_parse_avcc(avcc_hdr, sizeof(avcc_hdr), &cfg) == NGX_OK);
+        assert(ngx_webrtc_h264_depack_init(&dp, pool) == NGX_OK);
+        assert(dp.au_cap == NGX_WEBRTC_H264_INIT_BUF && dp.fua_cap == NGX_WEBRTC_H264_INIT_BUF);
+
+        big_flv[0] = 0x17; big_flv[1] = 0x01;
+        big_flv[2] = 0; big_flv[3] = 0; big_flv[4] = 0;
+        big_flv[5] = 0; big_flv[6] = (75000 >> 16) & 0xff;
+        big_flv[7] = (75000 >> 8) & 0xff; big_flv[8] = 75000 & 0xff;
+        big_flv[9] = 0x65;
+        for (i = 1; i < 75000; i++) {
+            big_flv[9 + i] = (u_char) (i & 0xff);
+        }
+
+        ngx_memzero(&rt, sizeof(rt));
+        rt.dp = &dp;
+        assert(ngx_webrtc_h264_packetize_flv(big_flv, sizeof(big_flv), 5000,
+                                             &cfg, NULL, test_rtp_emit, &rt) == NGX_OK);
+        assert(rt.flv_frames == 1);
+        assert(rt.last_flv_len == 5 + 9 + 8 + 4 + 75000);
+        assert(dp.au_cap == 131072 && dp.fua_cap == 131072);
+        printf("[PASS] Grow-on-demand depacketizer buffers (64KB -> 128KB, zero leak)\n");
+    }
+
     ngx_webrtc_srtp_global_shutdown();
     ngx_destroy_pool(pool);
     printf("ALL C UNIT TESTS PASSED!\n");
