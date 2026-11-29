@@ -2026,6 +2026,7 @@ ngx_rtmp_webrtc_bcast_video_cb(void *ctx, const u_char *payload,
 {
     ngx_webrtc_bcast_ctx_t  *bc = ctx;
     ngx_webrtc_session_t    *sub_ws;
+    ngx_uint_t               sent = 0;
     uint16_t                 pub_seq = 0;
     ngx_webrtc_send_batch_t *batch = &ngx_webrtc_worker.send_batch;
 
@@ -2054,8 +2055,12 @@ ngx_rtmp_webrtc_bcast_video_cb(void *ctx, const u_char *payload,
                 payload, payload_len, bc->pub_wctx != NULL ? 1 : 0,
                 pub_seq, batch) == NGX_OK)
         {
-            bc->peers++;
+            sent++;
         }
+    }
+
+    if (sent > bc->peers) {
+        bc->peers = sent;
     }
 
     ngx_rtmp_webrtc_batch_flush(batch);
@@ -2069,6 +2074,7 @@ ngx_rtmp_webrtc_bcast_opus_cb(void *ctx, const u_char *opus_data,
 {
     ngx_webrtc_bcast_ctx_t  *bc = ctx;
     ngx_webrtc_session_t    *sub_ws;
+    ngx_uint_t               sent = 0;
     ngx_webrtc_send_batch_t *batch = &ngx_webrtc_worker.send_batch;
 
     batch->count = 0;
@@ -2083,8 +2089,12 @@ ngx_rtmp_webrtc_bcast_opus_cb(void *ctx, const u_char *opus_data,
         if (ngx_rtmp_webrtc_send_rtp_to_sub_ex(sub_ws, 0, 0, rtp_ts,
                 opus_data, opus_len, 0, 0, batch) == NGX_OK)
         {
-            bc->peers++;
+            sent++;
         }
+    }
+
+    if (sent > bc->peers) {
+        bc->peers = sent;
     }
 
     ngx_rtmp_webrtc_batch_flush(batch);
