@@ -45,10 +45,8 @@ struct ngx_webrtc_opus_to_aac_s {
     int16_t          pcm_fifo[NGX_WEBRTC_PCM_FIFO_SAMPLES * NGX_WEBRTC_OPUS_CH];
     size_t           pcm_samples; /* per channel */
     int64_t          pts_samples;
-    int64_t          rtp_samples;
     ngx_flag_t       ts_base_set;
     uint32_t         ts_base;
-    uint32_t         last_rtp_ts;
     ngx_flag_t       asc_emitted;
     u_char           asc[16];
     size_t           asc_len;
@@ -57,7 +55,7 @@ struct ngx_webrtc_opus_to_aac_s {
 
 ngx_webrtc_aac_to_opus_t *
 ngx_webrtc_aac_to_opus_create(const u_char *asc, size_t asc_len,
-    ngx_uint_t opus_complexity, ngx_uint_t opus_bitrate, ngx_log_t *log)
+    ngx_log_t *log)
 {
     ngx_webrtc_aac_to_opus_t  *tc;
     const AVCodec             *codec;
@@ -110,15 +108,7 @@ ngx_webrtc_aac_to_opus_create(const u_char *asc, size_t asc_len,
         goto failed;
     }
 
-    if (opus_complexity > 10) {
-        opus_complexity = 5;
-    }
-    if (opus_bitrate < 6000 || opus_bitrate > 510000) {
-        opus_bitrate = 96000;
-    }
-
-    opus_encoder_ctl(tc->enc, OPUS_SET_BITRATE((opus_int32) opus_bitrate));
-    opus_encoder_ctl(tc->enc, OPUS_SET_COMPLEXITY((opus_int32) opus_complexity));
+    opus_encoder_ctl(tc->enc, OPUS_SET_BITRATE(96000));
     opus_encoder_ctl(tc->enc, OPUS_SET_INBAND_FEC(1));
 
     return tc;
@@ -431,22 +421,10 @@ ngx_webrtc_opus_to_aac_process(ngx_webrtc_opus_to_aac_t *tc,
 
     if (!tc->ts_base_set) {
         tc->ts_base = rtp_ts;
-        tc->last_rtp_ts = rtp_ts;
-        tc->rtp_samples = 0;
         tc->ts_base_set = 1;
-    } else {
-        int32_t  delta = (int32_t) (rtp_ts - tc->last_rtp_ts);
-        if (delta > 0 && delta < NGX_WEBRTC_OPUS_SR * 60) {
-            tc->rtp_samples += (int64_t) delta;
-        }
-        tc->last_rtp_ts = rtp_ts;
-        /* Resync encoder PTS after Opus DTX silence or packet-loss gaps (>200ms) */
-        if (tc->rtp_samples > tc->pts_samples + (NGX_WEBRTC_OPUS_SR / 5)) {
-            tc->pts_samples = tc->rtp_samples;
-        }
     }
 
-    dts_ms = (uint32_t) ((tc->rtp_samples * 1000LL) / NGX_WEBRTC_OPUS_SR);
+    dts_ms = (uint32_t) ((uint32_t) (rtp_ts - tc->ts_base) / 48U);
 
     if (!tc->asc_emitted) {
         u_char  hdr[2 + 16];
@@ -507,11 +485,8 @@ ngx_webrtc_opus_to_aac_process(ngx_webrtc_opus_to_aac_t *tc,
             if (tc->pkt->size > 0 &&
                 (size_t) tc->pkt->size + 2 <= sizeof(flv))
             {
-                int64_t   pts = (tc->pkt->pts != AV_NOPTS_VALUE)
-                    ? tc->pkt->pts : tc->rtp_samples;
-                int64_t   out_ms = (pts > 0)
-                    ? ((pts * 1000LL) / NGX_WEBRTC_OPUS_SR) : 0;
-                uint32_t  out_dts = (uint32_t) out_ms;
+                uint32_t  out_dts = (uint32_t) ((tc->pkt->pts * 1000LL) /
+                                                NGX_WEBRTC_OPUS_SR);
                 flv[0] = 0xaf; /* AAC stereo */
                 flv[1] = 0x01; /* AAC raw */
                 ngx_memcpy(flv + 2, tc->pkt->data, (size_t) tc->pkt->size);
@@ -534,7 +509,7 @@ ngx_webrtc_opus_to_aac_process(ngx_webrtc_opus_to_aac_t *tc,
 
 ngx_webrtc_aac_to_opus_t *
 ngx_webrtc_aac_to_opus_create(const u_char *asc, size_t asc_len,
-    ngx_uint_t opus_complexity, ngx_uint_t opus_bitrate, ngx_log_t *log)
+    ngx_log_t *log)
 {
     ngx_log_error(NGX_LOG_WARN, log, 0,
         "webrtc transcode: compiled without libopus/libavcodec; "

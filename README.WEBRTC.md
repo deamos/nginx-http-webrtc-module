@@ -64,7 +64,6 @@ tar -xzf nginx-1.31.9.tar.gz
 cd nginx-1.31.9
 
 ./configure \
-  --with-cc-opt="-O2" \
   --with-http_ssl_module \
   --with-threads \
   --add-module=/path/to/nginx-http-webrtc-module
@@ -77,7 +76,6 @@ sudo make install
 
 ```bash
 ./configure \
-  --with-cc-opt="-O2" \
   --with-http_ssl_module \
   --with-threads \
   --add-dynamic-module=/path/to/nginx-http-webrtc-module
@@ -109,11 +107,9 @@ load_module modules/ngx_http_webrtc_module.so;
 | `webrtc_dtls_key <path>;` | `rtmp` | *(ephemeral)* | Optional PEM private key for DTLS. |
 | `webrtc_timeout <time>;` | `rtmp` | `15s` | Idle UDP session timeout before auto-closing the stream. |
 | `webrtc_nack on\|off;` | `rtmp` | `on` | Enable RFC 4585 RTCP NACK packet loss retransmission. |
-| `webrtc_nack_buffer_size <n>;` | `rtmp` | `512` | Shared per-publisher RTP packets cached for NACK retransmission (rounded up to power of two). |
+| `webrtc_nack_buffer_size <n>;` | `rtmp` | `512` | Per-viewer RTP packets cached for NACK retransmission. |
 | `webrtc_max_sessions <n>;` | `rtmp` | `256` | Maximum concurrent WebRTC sessions per worker (`0` = unlimited). |
 | `webrtc_audio_transcode on\|off;` | `rtmp`, `server`, `application` | `on` | Enable shared per-stream `AAC <-> Opus` transcoding. |
-| `webrtc_opus_complexity <0-10>;` | `rtmp`, `server`, `application` | `5` | `libopus` encoder complexity (`0` = lowest CPU, `10` = max quality). |
-| `webrtc_opus_bitrate <bps>;` | `rtmp`, `server`, `application` | `96000` | Target Opus encoder bitrate in bits/sec (`6000`–`510000`) for `RTMP (AAC) -> WebRTC (Opus)`. |
 | `webrtc_bframe_mode warn\|pass\|drop;` | `rtmp`, `server`, `application` | `warn` | Handling of RTMP H.264 B-frames (`CompositionTime != 0`). |
 | `webrtc_wait_key on\|off;` | `rtmp`, `server`, `application` | `on` | Wait for an IDR keyframe before starting video egress to new WHEP viewers. |
 | `webrtc_keyframe_interval <time>;` | `rtmp`, `server`, `application` | `2s` | Interval for compound RTCP `RR + PLI` keyframe requests to WHIP publishers (ensures smooth HLS splits, recording, and fast viewer joins). |

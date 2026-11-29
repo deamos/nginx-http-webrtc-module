@@ -49,8 +49,6 @@ typedef struct {
 typedef struct {
     ngx_flag_t                 webrtc;
     ngx_flag_t                 audio_transcode;
-    ngx_uint_t                 opus_complexity;
-    ngx_uint_t                 opus_bitrate;
     ngx_uint_t                 bframe_mode;
     ngx_flag_t                 wait_key;
     ngx_flag_t                 gop_cache;
@@ -78,12 +76,6 @@ typedef struct {
     uint16_t                   video_pub_seq;
 } ngx_rtmp_webrtc_ctx_t;
 
-typedef union {
-    ngx_webrtc_h264_depacketizer_t  h264;
-    ngx_webrtc_h265_depacketizer_t  h265;
-    ngx_webrtc_av1_depacketizer_t   av1;
-} ngx_webrtc_depack_u;
-
 struct ngx_webrtc_session_s {
     ngx_webrtc_session_t      *next;
     ngx_webrtc_session_t     **prev;
@@ -95,10 +87,6 @@ struct ngx_webrtc_session_s {
     ngx_webrtc_session_t     **ufrag_prev;
     ngx_webrtc_session_t      *peer_next;
     ngx_webrtc_session_t     **peer_prev;
-
-    /* O(1) per-stream WHEP subscriber list (avoids walking RTMP/FLV peers) */
-    ngx_webrtc_session_t      *sub_next;
-    ngx_webrtc_session_t     **sub_prev;
 
     ngx_pool_t                *pool;
     ngx_connection_t          *dummy_conn;
@@ -138,8 +126,7 @@ struct ngx_webrtc_session_s {
     socklen_t                  peer_addrlen;
     ngx_flag_t                 peer_addr_set;
 
-    /* Transient SDP offer (allocated on HTTP r->pool; cleared once answer is sent) */
-    ngx_webrtc_sdp_offer_t    *offer;
+    ngx_webrtc_sdp_offer_t     offer;
     ngx_webrtc_dtls_t          dtls;
     ngx_webrtc_srtp_t          srtp_in;
     ngx_webrtc_srtp_t          srtp_out;
@@ -159,17 +146,15 @@ struct ngx_webrtc_session_s {
     uint32_t                   audio_ssrc_remote;
     uint16_t                   audio_seq;
 
-    /* WHIP ingest state (allocated lazily only for publishers) */
-    ngx_webrtc_depack_u       *depack;
+    /* WHIP ingest state (union saves 2x depacketizer struct overhead) */
+    union {
+        ngx_webrtc_h264_depacketizer_t  h264;
+        ngx_webrtc_h265_depacketizer_t  h265;
+        ngx_webrtc_av1_depacketizer_t   av1;
+    } depack;
     ngx_webrtc_opus_to_aac_t       *opus_to_aac;
     ngx_flag_t                      opus_to_aac_tried;
     ngx_flag_t                      meta_sent;
-    ngx_msec_t                      media_start_msec;
-    ngx_flag_t                      media_start_set;
-    uint32_t                        video_ts_offset_ms;
-    ngx_flag_t                      video_ts_offset_set;
-    uint32_t                        audio_ts_offset_ms;
-    ngx_flag_t                      audio_ts_offset_set;
     ngx_flag_t                      audio_transcode;
     ngx_flag_t                      wait_key;
     ngx_uint_t                      bframe_mode;

@@ -21,8 +21,7 @@ typedef ngx_int_t (*ngx_webrtc_aac_emit_pt)(void *ctx,
 
 /* RTMP (AAC) -> WebRTC (Opus 48kHz stereo 20ms) */
 ngx_webrtc_aac_to_opus_t *ngx_webrtc_aac_to_opus_create(
-    const u_char *asc, size_t asc_len,
-    ngx_uint_t opus_complexity, ngx_uint_t opus_bitrate, ngx_log_t *log);
+    const u_char *asc, size_t asc_len, ngx_log_t *log);
 void ngx_webrtc_aac_to_opus_destroy(ngx_webrtc_aac_to_opus_t *tc);
 ngx_int_t ngx_webrtc_aac_to_opus_process(ngx_webrtc_aac_to_opus_t *tc,
     const u_char *raw_aac, size_t raw_aac_len, uint32_t dts_ms,

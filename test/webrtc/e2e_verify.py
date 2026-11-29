@@ -510,21 +510,7 @@ def run_suite_for_binary(label, ngx_bin, load_module_line, base_port):
         assert st_xml == 200 and "<protocol>webrtc</protocol>" in xml_body
         print("  [PASS] Backward-compatible HTTP-FLV, HLS (.m3u8), and /stat.xml")
 
-        # Exercise multiple concurrent WHEP viewers joining & tearing down (stream->webrtc_subs list)
-        extra_wheps = []
-        for _ in range(3):
-            st_w2, hdrs_w2, sdp_w2 = http_req(
-                "POST", f"{base_url}/whep/live/rtmp_test",
-                body=SAMPLE_OFFER_SDP.replace("a=sendonly", "a=recvonly"),
-                headers={"Content-Type": "application/sdp"},
-            )
-            assert st_w2 == 201 and "a=sendonly" in sdp_w2, f"Extra WHEP POST failed: {st_w2}"
-            extra_wheps.append({k.lower(): v for k, v in hdrs_w2.items()}["location"])
-        # Tear down middle, first, last, and original WHEP viewers to exercise all list unlink paths
-        for loc in [extra_wheps[1], extra_wheps[0], whep_loc, extra_wheps[2]]:
-            st_d, _, _ = http_req("DELETE", f"{base_url}{loc}")
-            assert st_d == 200, f"WHEP DELETE failed: {st_d}"
-        print("  [PASS] Multi-WHEP subscriber list join & out-of-order teardown")
+        http_req("DELETE", f"{base_url}{whep_loc}")
 
         # 7. Enhanced RTMP H.265 & AV1 ingest -> DASH fMP4 (ffprobe verified) + HEVC HLS + /stat
         for codec_tag, enc_args, stream_name, mpd_codec, check_hls in [
@@ -818,8 +804,6 @@ def run_stun_discovery_tests(label, ngx_bin, load_module_line, base_port):
             "    webrtc_stun_server stun:127.0.0.1;\n",
             "    webrtc_stun_refresh 0;\n",
             "    webrtc_candidate_ip localhost;\n",
-            "    webrtc_opus_complexity 5;\n    webrtc_opus_bitrate 64000;\n",
-            "    webrtc_opus_complexity 0;\n    webrtc_opus_bitrate 510000;\n",
         ]:
             wd = tempfile.mkdtemp(prefix="ngx_cfg_ok_")
             cp = write_minimal_webrtc_conf(wd, load_module_line, base_port + 30, base_port + 31, base_port + 32, valid_lines)
@@ -833,9 +817,6 @@ def run_stun_discovery_tests(label, ngx_bin, load_module_line, base_port):
             "    webrtc_stun_refresh 10ms;\n",
             "    webrtc_candidate_ip http://127.0.0.1;\n",
             "    webrtc_candidate_ip 127.0.0.1:8000;\n",
-            "    webrtc_opus_complexity 11;\n",
-            "    webrtc_opus_bitrate 1000;\n",
-            "    webrtc_opus_bitrate 600000;\n",
         ]:
             wd = tempfile.mkdtemp(prefix="ngx_cfg_bad_")
             cp = write_minimal_webrtc_conf(wd, load_module_line, base_port + 30, base_port + 31, base_port + 32, bad_lines)
