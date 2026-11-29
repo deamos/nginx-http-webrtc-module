@@ -1321,7 +1321,7 @@ ngx_rtmp_set_virtual_server(ngx_rtmp_session_t *s, ngx_str_t *host)
     s->server_changed = 1;
     s->srv_conf = cscf->ctx->srv_conf;
 
-    if (dcscf->out_queue != cscf->out_queue) {
+    if (!s->webrtc && dcscf->out_queue != cscf->out_queue) {
         /* use new pool */
         s->out_temp_pool = ngx_create_pool(4096, s->connection->log);
         if (s->out_temp_pool == NULL) {
@@ -1346,7 +1346,7 @@ ngx_rtmp_set_virtual_server(ngx_rtmp_session_t *s, ngx_str_t *host)
         s->out_queue = cscf->out_queue;
     }
 
-    if (dcscf->max_streams != cscf->max_streams) {
+    if (!s->webrtc && dcscf->max_streams != cscf->max_streams) {
         /* use new pool */
         s->in_streams_temp_pool = ngx_create_pool(4096, s->connection->log);
         if (s->in_streams_temp_pool == NULL) {

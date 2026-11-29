@@ -449,8 +449,11 @@ ngx_http_webrtc_req_cleanup(void *data)
 {
     ngx_http_webrtc_req_ctx_t  *ctx = data;
 
-    if (ctx->ws && ctx->ws->pending_r) {
-        ctx->ws->pending_r = NULL;
+    if (ctx->ws) {
+        if (ctx->ws->pending_r) {
+            ctx->ws->pending_r = NULL;
+        }
+        ctx->ws->offer = NULL;
     }
 }
 

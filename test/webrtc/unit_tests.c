@@ -748,6 +748,58 @@ main(void)
         printf("[PASS] RFC 5389 STUN Binding Request/Response, XOR/legacy mapped addr & malformed rejections\n");
     }
 
+    /* 9. Zero-copy NACK ring buffer: power-of-2 rounding, wraparound & eviction */
+    {
+        ngx_webrtc_nack_buf_t    nb;
+        ngx_webrtc_nack_slot_t  *slot;
+        ngx_webrtc_rtp_pkt_t     parsed;
+        u_char                   payload[32];
+        u_char                   oversized[NGX_WEBRTC_RTP_MAX_PACKET];
+        size_t                   i;
+
+        for (i = 0; i < sizeof(payload); i++) {
+            payload[i] = (u_char) (0x30 + i);
+        }
+        ngx_memzero(oversized, sizeof(oversized));
+
+        /* Non-power-of-2 capacity (300) must round up to 512 (mask=511) */
+        assert(ngx_webrtc_nack_buf_init(&nb, pool, 300) == NGX_OK);
+        assert(nb.capacity == 512 && nb.mask == 511);
+
+        /* Store across uint16_t wraparound */
+        for (i = 0; i < 4; i++) {
+            uint16_t  s = (uint16_t) (65534 + i);
+            payload[0] = (u_char) i;
+            ngx_webrtc_nack_buf_store_rtp(&nb, (uint8_t) (i & 1), s,
+                                          90000 + (uint32_t) i * 3000,
+                                          payload, sizeof(payload));
+        }
+
+        for (i = 0; i < 4; i++) {
+            uint16_t  s = (uint16_t) (65534 + i);
+            slot = ngx_webrtc_nack_buf_get(&nb, s);
+            assert(slot != NULL && slot->len == 12 + sizeof(payload));
+            assert(ngx_webrtc_rtp_parse(slot->data, slot->len, &parsed) == NGX_OK);
+            assert(parsed.seq == s && parsed.marker == (i & 1));
+            assert(parsed.ts == 90000 + (uint32_t) i * 3000);
+            assert(parsed.payload_len == sizeof(payload) && parsed.payload[0] == (u_char) i);
+        }
+
+        /* Overwriting slot (65534 + 512 = 510) must evict 65534 cleanly */
+        payload[0] = 0xEE;
+        ngx_webrtc_nack_buf_store_rtp(&nb, 1, (uint16_t) (65534 + 512), 123456,
+                                      payload, sizeof(payload));
+        assert(ngx_webrtc_nack_buf_get(&nb, 65534) == NULL);
+        slot = ngx_webrtc_nack_buf_get(&nb, (uint16_t) (65534 + 512));
+        assert(slot != NULL && slot->data[12] == 0xEE);
+
+        /* Oversized payload must be safely ignored */
+        ngx_webrtc_nack_buf_store_rtp(&nb, 0, 100, 999, oversized, sizeof(oversized));
+        assert(ngx_webrtc_nack_buf_get(&nb, 100) == NULL);
+
+        printf("[PASS] Zero-copy NACK ring buffer (pow2 bitmask, seq wraparound, eviction & bounds)\n");
+    }
+
     ngx_webrtc_srtp_global_shutdown();
     ngx_destroy_pool(pool);
     printf("ALL C UNIT TESTS PASSED!\n");

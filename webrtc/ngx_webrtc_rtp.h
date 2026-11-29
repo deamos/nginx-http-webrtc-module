@@ -48,6 +48,7 @@ typedef struct {
 typedef struct {
     ngx_webrtc_nack_slot_t  *slots;
     ngx_uint_t               capacity;
+    ngx_uint_t               mask;
 } ngx_webrtc_nack_buf_t;
 
 ngx_flag_t ngx_webrtc_rtcp_is_rtcp(const u_char *buf, size_t len);
@@ -76,6 +77,8 @@ ngx_int_t ngx_webrtc_nack_buf_init(ngx_webrtc_nack_buf_t *nb,
     ngx_pool_t *pool, ngx_uint_t capacity);
 void ngx_webrtc_nack_buf_store(ngx_webrtc_nack_buf_t *nb, uint16_t seq,
     const u_char *pkt, size_t len);
+void ngx_webrtc_nack_buf_store_rtp(ngx_webrtc_nack_buf_t *nb, uint8_t marker,
+    uint16_t seq, uint32_t rtp_ts, const u_char *payload, size_t payload_len);
 ngx_webrtc_nack_slot_t *ngx_webrtc_nack_buf_get(ngx_webrtc_nack_buf_t *nb,
     uint16_t seq);
 
